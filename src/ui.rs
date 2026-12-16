@@ -202,10 +202,12 @@ fn draw_header(buf: &mut Buffer, app: &App, area: Rect) {
         String::new()
     };
     let right = format!("{n} machine{} · {when} ", if n == 1 { "" } else { "s" });
-    put(buf, area.x, area.y, Line::from(spans), area.width);
+    let left = Line::from(spans);
+    let lw = left.width() as u16;
+    put(buf, area.x, area.y, left, area.width);
     let r = Line::styled(right, meta());
     let w = r.width() as u16;
-    if w + 44 < area.width {
+    if lw + w + 2 <= area.width {
         put(buf, area.right() - w, area.y, r, w);
     }
     rule(buf, area.x, area.y + 1, area.width, faint());
@@ -318,11 +320,16 @@ fn row_lines(app: &App, row: &Row, w: u16, name_w: usize, selected: bool) -> [Li
         st(TEXT)
     };
     let name: String = m.name.chars().take(name_w).collect();
+    let room = (w as usize).saturating_sub(name_w + 4);
+    let mut heading = p.title.clone();
+    if heading.chars().count() > room {
+        heading = heading.chars().take(room.saturating_sub(1)).collect::<String>() + "…";
+    }
     let first = vec![
         Span::raw("  "),
         Span::styled(format!("{name:<name_w$}"), st(tab_for(&m.name))),
         Span::raw("  "),
-        Span::styled(p.title.clone(), title),
+        Span::styled(heading, title),
     ];
     let max = (w as usize).saturating_sub(name_w + 6);
     let mut detail = p.detail.clone();
@@ -405,6 +412,10 @@ fn draw_problems(buf: &mut Buffer, app: &App, area: Rect) {
     let items = items(&rows);
     let sel = app.sel.min(rows.len() - 1);
     let sel_at = items.iter().position(|it| matches!(it, Item::Problem(n) if *n == sel)).unwrap_or(0);
+    // When the list doesn't fit, its last line says where you are in it.
+    let total: u16 = items.iter().map(height).sum();
+    let overflow = total > list.height;
+    let list = if overflow { Rect { height: list.height.saturating_sub(1), ..list } } else { list };
     // Start where the selected problem, and its heading, still fit.
     let mut start = 0;
     let bottom = |from: usize| items[from..=sel_at].iter().map(height).sum::<u16>();
@@ -439,10 +450,10 @@ fn draw_problems(buf: &mut Buffer, app: &App, area: Rect) {
         }
         y += h;
     }
-    if rows.len() > 1 && (start > 0 || items[start..].iter().map(height).sum::<u16>() > list.height) {
-        let more = Line::styled(format!(" {} of {} ", sel + 1, rows.len()), meta());
+    if overflow {
+        let more = Line::styled(format!("{} of {} ↕", sel + 1, rows.len()), meta());
         let w = more.width() as u16;
-        put(buf, area.right() - 1 - w, area.bottom() - 1, more, w);
+        put(buf, list.right().saturating_sub(w), list.bottom(), more, w);
     }
 }
 
