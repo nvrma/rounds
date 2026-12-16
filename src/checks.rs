@@ -843,8 +843,8 @@ mod tests {
     fn certificates_close_to_expiry() {
         let r = report(
             "@@certs\n\
-             cert|/etc/letsencrypt/live/lumio.dev/cert.pem|Dec 20 10:00:00 2026 GMT|CN = lumio.dev\n\
-             cert|port 443|Dec 20 10:00:00 2026 GMT|CN=lumio.dev\n\
+             cert|/etc/letsencrypt/live/example.com/cert.pem|Dec 20 10:00:00 2026 GMT|CN = example.com\n\
+             cert|port 443|Dec 20 10:00:00 2026 GMT|CN=example.com\n\
              cert|/var/lib/caddy/.local/share/caddy/certificates/x/a.com/a.com.crt|Jan  2 00:00:00 2027 GMT|/CN=a.com\n\
              cert|/etc/ssl/old.pem|Dec  1 00:00:00 2026 GMT|C = US, O = Old, CN = old.example\n\
              cert|/etc/ssl/fine.pem|Jun  1 00:00:00 2027 GMT|CN = fine.example\n\
@@ -855,12 +855,12 @@ mod tests {
         assert_eq!(
             titles,
             [
-                "Certificate for lumio.dev expires in 4 days",
+                "Certificate for example.com expires in 4 days",
                 "Certificate for old.example expired",
                 "Certificate for a.com expires in 17 days"
             ]
         );
-        assert_eq!(ps[0].fix.as_ref().unwrap().command, "sudo certbot renew --cert-name lumio.dev");
+        assert_eq!(ps[0].fix.as_ref().unwrap().command, "sudo certbot renew --cert-name example.com");
         assert!(ps[1].fix.is_none());
         assert!(ps[1].detail.starts_with("15 days ago"));
         assert_eq!(ps[2].fix.as_ref().unwrap().command, "sudo systemctl reload caddy");

@@ -13,21 +13,24 @@
 </div>
 
 ```
- rounds · 5 need you · 3 now · 4 machines                                        checked just now
-┌─ M A C H I N E S ────────┐┍━ N E E D S   Y O U ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┑
-│  All machines 5          ││ ✗ nas      Disk / is 97% full                                        │
-│ ● local                  ││   1.3 GB free of 42.1 GB · f fixes it                                │
-│ ✗ nas                 2  ││ ✗ web      Certificate for lumio.dev expires in 3 days               │
-│ ✗ web                 2  ││   19 Dec 2026 · /etc/letsencrypt/live/lumio.dev/cert.pem · f fixes it│
-│ ! pi                  1  ││ ✗ web      jellyfin keeps restarting                                 │
-│                          ││   jellyfin/jellyfin · Restarting (1) 4 seconds ago · f fixes it      │
-│                          ││ ! nas      12 security updates (31 in all)                           │
-│                          ││   openssl, libc6, curl and 9 more · f fixes it                       │
-│                          ││ ! pi       Needs a reboot                                            │
-│                          ││   linux-image-6.8.0-50-generic · up 40d · f fixes it                 │
-│                          ││ · local    4 updates                                                 │
-│                          ││   git, node, python@3.13, ripgrep · f fixes it                       │
-└──────────────────────────┘└──────────────────────────────────────────────────────────────────────┘
+ rounds · 6 need you · 4 now · 4 machines                                                              checked just now
+┌─ M A C H I N E S ────────┐┍━ N E E D S   Y O U ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┑
+│  All machines 6          ││ ✗ nas  / is 97% full                                                                     │
+│ ✗ nas                 3  ││   1.3 GB free of 42.1 GB · f fixes it                                                    │
+│ ✗ web                 2  ││ ✗ nas  jellyfin keeps restarting                                                         │
+│ ! pi                  1  ││   jellyfin/jellyfin · Restarting (1) 4 seconds ago · f fixes it                          │
+│ ● vps                    ││ ✗ web  backup.service failed                                                             │
+│                          ││   Nightly backup to the NAS · f fixes it                                                 │
+│                          ││ ✗ web  Certificate for example.com expires in 3 days                                     │
+│                          ││   19 Dec 2026 · /etc/letsencrypt/live/example.com/cert.pem · f fixes it                  │
+│                          ││ ! nas  12 security updates (31 in all)                                                   │
+│                          ││   openssl, libssl3, libc6, curl, libcurl4, sudo, tzdata, libexpat1 and 23 more · f fixe… │
+│                          ││ ! pi   Needs a reboot                                                                    │
+│                          ││   linux-image-6.6.62+rpt-rpi-v8 · up 40d · f fixes it                                    │
+│                          ││ · pi   3 updates                                                                         │
+│                          ││   raspi-firmware, rpi-eeprom, libcamera0.3 · f fixes it                                  │
+│                          ││                                                                                          │
+└──────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────────────┘
  enter details   f fix   s shell   i ignore   r check again   ? keys   q quit
 ```
 
