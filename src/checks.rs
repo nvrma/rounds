@@ -56,6 +56,10 @@ pub struct Fix {
     pub what: String,
     /// Takes the machine or a service away for a while (a reboot, say).
     pub disruptive: bool,
+    /// Runs on this computer, not on the machine (setting up a key, say).
+    pub here: bool,
+    /// Only takes effect on a new login, so rounds logs in again after it.
+    pub relogin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +107,24 @@ impl Problem {
     }
 
     pub(crate) fn fix(mut self, command: impl Into<String>, what: impl Into<String>) -> Self {
-        self.fix = Some(Fix { command: command.into(), what: what.into(), disruptive: false });
+        self.fix =
+            Some(Fix { command: command.into(), what: what.into(), disruptive: false, here: false, relogin: false });
+        self
+    }
+
+    /// A fix that runs on this computer.
+    pub(crate) fn fix_here(mut self, command: impl Into<String>, what: impl Into<String>) -> Self {
+        self = self.fix(command, what);
+        if let Some(f) = &mut self.fix {
+            f.here = true;
+        }
+        self
+    }
+
+    pub(crate) fn relogin(mut self) -> Self {
+        if let Some(f) = &mut self.fix {
+            f.relogin = true;
+        }
         self
     }
 
@@ -249,6 +270,71 @@ pub fn problems(r: &Report, now: i64) -> Vec<Problem> {
     out
 }
 
+// ---------------------------------------------------------------- coverage
+
+/// How well rounds can check one thing on a machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Covered {
+    /// Checked.
+    Yes,
+    /// Doesn't apply here (no containers, say).
+    NotHere,
+    /// Could be checked, but something is missing: the text says what.
+    Missing,
+}
+
+/// What rounds could check on a machine, and what it couldn't and why, for
+/// the machine card.
+pub fn coverage(r: &Report) -> Vec<(Check, Covered, String)> {
+    let mut out = Vec::new();
+    let n = mounts(r).len();
+    out.push((Check::Disk, Covered::Yes, format!("{n} disk{}", if n == 1 { "" } else { "s" })));
+    let pm: Vec<&str> =
+        [("apt-get", "apt"), ("dnf", "dnf"), ("pacman", "pacman"), ("apk", "apk"), ("brew", "Homebrew")]
+            .iter()
+            .filter(|(c, _)| r.has(c))
+            .map(|(_, n)| *n)
+            .collect();
+    let mac = r.system().is_mac();
+    match (pm.is_empty(), mac) {
+        (true, false) => out.push((Check::Updates, Covered::NotHere, "no package manager rounds knows".into())),
+        (true, true) => out.push((Check::Updates, Covered::Yes, "Software Update".into())),
+        (false, _) => {
+            let mut s = pm.join(", ");
+            if mac {
+                s = format!("Software Update, {s}");
+            }
+            out.push((Check::Updates, Covered::Yes, s));
+        }
+    }
+    out.push((Check::Reboot, Covered::Yes, if mac { "macOS".into() } else { "kernel and packages".into() }));
+    let systemd = r.has("systemctl");
+    out.push(match (systemd, r.has("brew") && mac) {
+        (true, _) => (Check::Service, Covered::Yes, "systemd".into()),
+        (false, true) => (Check::Service, Covered::Yes, "Homebrew services".into()),
+        _ => (Check::Service, Covered::NotHere, "no systemd".into()),
+    });
+    let c = r.values("containers");
+    out.push(match (c.get("engine").map(String::as_str), c.get("access").map(String::as_str)) {
+        (Some(e), _) if e.starts_with("sudo") => (Check::Container, Covered::Yes, "Docker, through sudo".into()),
+        (Some("podman"), _) => (Check::Container, Covered::Yes, "Podman".into()),
+        (Some(_), _) => (Check::Container, Covered::Yes, "Docker".into()),
+        (None, Some("denied")) => {
+            (Check::Container, Covered::Missing, "Docker is here, but your account can't use it".into())
+        }
+        _ => (Check::Container, Covered::NotHere, "no Docker or Podman".into()),
+    });
+    let certs = r.rows("certs", "cert").count();
+    out.push(if !r.has("openssl") {
+        (Check::Certificate, Covered::Missing, "openssl isn't installed, so certificates aren't read".into())
+    } else if certs == 0 {
+        (Check::Certificate, Covered::NotHere, "none found".into())
+    } else {
+        (Check::Certificate, Covered::Yes, format!("{certs} found"))
+    });
+    out
+}
+
 // -------------------------------------------------------------------- disk
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,8 +408,11 @@ pub fn size(k: u64) -> String {
 
 /// The cleanup that is always safe: package caches, old logs and image
 /// layers no container uses. Only for the disk those live on.
-fn cleanup(r: &Report) -> Option<String> {
+/// The safe cleanup for a full system disk, and what it does in words that
+/// match the command exactly.
+fn cleanup(r: &Report) -> Option<(String, String)> {
     let mut steps = Vec::new();
+    let mut words = Vec::new();
     if r.has("apt-get") {
         steps.push("sudo apt-get clean".to_string());
     } else if r.has("dnf") {
@@ -331,13 +420,28 @@ fn cleanup(r: &Report) -> Option<String> {
     } else if r.has("pacman") {
         steps.push("sudo pacman -Sc --noconfirm".to_string());
     }
+    if !steps.is_empty() {
+        words.push("clears downloaded package files");
+    }
     if r.has("journalctl") {
         steps.push("sudo journalctl --vacuum-size=200M".to_string());
+        words.push("trims system logs to 200 MB");
     }
     if let Some(engine) = engine(r) {
         steps.push(format!("{engine} image prune -f"));
+        words.push("removes untagged container images that nothing uses");
     }
-    (!steps.is_empty()).then(|| steps.join(" && "))
+    if steps.is_empty() {
+        return None;
+    }
+    let mut said = words.join(", ");
+    if let Some(i) = said.rfind(", ") {
+        said.replace_range(i..i + 2, " and ");
+    }
+    let mut said: Vec<char> = said.chars().collect();
+    said[0] = said[0].to_ascii_uppercase();
+    let said: String = said.into_iter().collect();
+    Some((steps.join(" && "), format!("{said}. Nothing else is deleted.")))
 }
 
 fn disks(r: &Report) -> Vec<Problem> {
@@ -362,9 +466,9 @@ fn disks(r: &Report) -> Vec<Problem> {
             ));
         if !mac
             && (m.mount == "/" || m.mount == "/var")
-            && let Some(cmd) = cleanup(r)
+            && let Some((cmd, said)) = cleanup(r)
         {
-            p = p.fix(cmd, "Clears the package cache, trims system logs to 200 MB and removes container image layers no container uses. Nothing else is deleted.");
+            p = p.fix(cmd, said);
         }
         out.push(p);
     }
@@ -552,7 +656,12 @@ fn containers(r: &Report) -> Vec<Problem> {
         out.push(
             Problem::new("ctr:access", Severity::Info, Check::Container, "Can't see the containers")
                 .detail("no permission to use Docker")
-                .explain("Docker runs here, but your account on this machine isn't allowed to use it, so rounds can't check the containers. Add the account to the docker group (which gives it root-level access) or allow `sudo docker` without a password."),
+                .explain("Docker runs here, but your account on this machine isn't allowed to use it, so rounds can't check the containers. The fix adds your account to the docker group. That lets it run Docker without sudo, which is as powerful as root, so only do it on a machine where your account is an admin anyway.")
+                .fix(
+                    "sudo usermod -aG docker \"$(id -un)\"",
+                    "Adds your account to the docker group. It counts from the next login, so rounds logs in again.",
+                )
+                .relogin(),
         );
     }
     let Some(engine) = engine(r) else { return out };
@@ -879,5 +988,33 @@ mod tests {
         assert_eq!(size(1_272_736), "1.3 GB");
         assert_eq!(span(90_000), "1d");
         assert!(parse_df("Filesystem 1024-blocks Used Available Capacity Mounted on").is_none());
+    }
+
+    #[test]
+    fn coverage_says_what_was_and_wasnt_checked() {
+        let r = report(
+            "@@os\nkernel=Linux\nhas=apt-get\nhas=systemctl\n@@disk\n/dev/sda 100 10 90 10% /\n@@containers\naccess=denied",
+        );
+        let c = coverage(&r);
+        let find = |k: Check| c.iter().find(|(x, _, _)| *x == k).unwrap();
+        assert_eq!(find(Check::Updates).1, Covered::Yes);
+        assert_eq!(find(Check::Service).2, "systemd");
+        assert_eq!(find(Check::Container).1, Covered::Missing);
+        assert_eq!(find(Check::Certificate).1, Covered::Missing, "no openssl");
+        let bare = coverage(&report("@@os\nkernel=Linux"));
+        assert!(bare.iter().any(|(k, c, _)| *k == Check::Updates && *c == Covered::NotHere));
+    }
+
+    #[test]
+    fn the_disk_fix_says_what_it_runs() {
+        let r = report("@@os\nkernel=Linux\nhas=apt-get\n@@disk\n/dev/sda 41152736 40740000 412736 99% /");
+        let fix = disks(&r)[0].fix.clone().unwrap();
+        assert_eq!(fix.command, "sudo apt-get clean");
+        assert_eq!(fix.what, "Clears downloaded package files. Nothing else is deleted.");
+        let r = report(
+            "@@os\nkernel=Linux\nhas=apt-get\nhas=journalctl\n@@containers\nengine=docker\n@@disk\n/dev/sda 41152736 40740000 412736 99% /",
+        );
+        let fix = disks(&r)[0].fix.clone().unwrap();
+        assert!(fix.what.contains(", trims system logs to 200 MB and removes"), "{}", fix.what);
     }
 }

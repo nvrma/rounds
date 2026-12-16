@@ -1,12 +1,42 @@
-//! Finding the machines: this computer, every machine in your ssh config and
-//! the ones on your tailnet. Nothing to set up.
+//! Finding the machines: this computer, every machine in your ssh config, the
+//! ones on your tailnet and the ones you added in rounds. Nothing to set up.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
-use crate::checks::{Check, Problem, Severity, System};
+use crate::checks::{Check, Problem, Report, Severity, System, shell_quote};
 use crate::hosts::{self, Host};
+use crate::list::{Address, List};
 use crate::probe::{Failure, Target};
 use crate::tailscale;
+
+/// Where rounds found a machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    Local,
+    /// A `Host` in this ssh config file.
+    Config(PathBuf),
+    Tailnet,
+    /// Added in rounds, with this address.
+    Added(String),
+}
+
+impl Source {
+    pub fn words(&self) -> String {
+        match self {
+            Source::Local => "this computer".into(),
+            Source::Config(p) => {
+                let home = dirs::home_dir().unwrap_or_default();
+                match p.strip_prefix(&home) {
+                    Ok(rest) => format!("from ~/{}", rest.display()),
+                    Err(_) => format!("from {}", p.display()),
+                }
+            }
+            Source::Tailnet => "from Tailscale".into(),
+            Source::Added(_) => "added in rounds".into(),
+        }
+    }
+}
 
 /// Git hosting: in many ssh configs, never a machine to check.
 const FORGES: [&str; 6] =
@@ -38,6 +68,9 @@ pub struct Machine {
     pub checked_at: Option<i64>,
     /// A machine that's usually asleep (a laptop): offline isn't a problem.
     pub portable: bool,
+    pub source: Source,
+    /// The last full report, for the machine card.
+    pub report: Option<Report>,
 }
 
 impl Machine {
@@ -51,7 +84,46 @@ impl Machine {
             system: None,
             checked_at: None,
             portable: false,
+            source: Source::Local,
+            report: None,
         }
+    }
+
+    pub fn with_source(mut self, source: Source) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// How to set up this computer's SSH key on the machine: make one if
+    /// there is none, then copy it with ssh-copy-id.
+    fn key_setup(&self) -> Option<String> {
+        let dest = self.dest()?;
+        let args: Vec<String> = match &self.source {
+            Source::Added(a) => Address::parse(a).map(|a| a.copy_id_args()).unwrap_or_else(|_| vec![dest.into()]),
+            _ => vec![dest.into()],
+        };
+        let mut copy = vec!["ssh-copy-id".to_string()];
+        if let Some(f) = hosts::config_override() {
+            copy.push("-F".into());
+            copy.push(shell_quote(&f.to_string_lossy()));
+        }
+        copy.extend(args.iter().map(|a| shell_quote(a)));
+        Some(format!(
+            "ls ~/.ssh/id_*.pub >/dev/null 2>&1 || ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519; {}",
+            copy.join(" ")
+        ))
+    }
+
+    /// Connect once in this terminal, to see and accept the host key.
+    fn first_connect(&self) -> Option<String> {
+        let dest = self.dest()?;
+        let mut cmd = vec!["ssh".to_string()];
+        if let Some(f) = hosts::config_override() {
+            cmd.push("-F".into());
+            cmd.push(shell_quote(&f.to_string_lossy()));
+        }
+        cmd.extend(["-o".into(), "BatchMode=no".into(), "--".into(), shell_quote(dest), "exit".into()]);
+        Some(cmd.join(" "))
     }
 
     pub fn dest(&self) -> Option<&str> {
@@ -66,7 +138,31 @@ impl Machine {
         match &self.state {
             State::Failed(f) => {
                 let sev = if f.serious { Severity::Critical } else { Severity::Warning };
-                Some(Problem::new("connection", sev, Check::Connection, f.title.clone()).explain(f.explain.clone()))
+                let mut explain = f.explain.clone();
+                if matches!(self.source, Source::Added(_)) && !f.serious {
+                    explain.push_str(" If the address is wrong, press x to remove the machine and a to add it again.");
+                }
+                let mut p = Problem::new("connection", sev, Check::Connection, f.title.clone()).explain(explain);
+                match f.kind {
+                    crate::probe::FailKind::Login => {
+                        if let Some(cmd) = self.key_setup() {
+                            p = p.detail("f sets up your SSH key, s logs in once").fix_here(
+                                cmd,
+                                "Makes an SSH key on this computer if you don't have one yet (it asks for an optional passphrase), then copies it to the machine. You type the machine's password once; after that rounds checks it with the key.",
+                            );
+                        }
+                    }
+                    crate::probe::FailKind::NewHostKey => {
+                        if let Some(cmd) = self.first_connect() {
+                            p = p.detail("f connects once so you can check its fingerprint").fix_here(
+                                cmd,
+                                "Connects to the machine in this terminal. ssh shows its fingerprint: type yes only if it matches the machine. If ssh then asks for a password, rounds offers to set up your key next.",
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                Some(p)
             }
             State::Offline(text) => {
                 let (sev, explain) = if self.portable {
@@ -109,11 +205,17 @@ pub fn local() -> Machine {
     Machine::new("local", Target::Local, "this computer")
 }
 
+/// Is this computer listed? Off with ROUNDS_NO_LOCAL, or when you hid it.
+pub fn local_shown(list: &List) -> bool {
+    std::env::var_os("ROUNDS_NO_LOCAL").is_none_or(|v| v.is_empty()) && !list.hidden.contains("local")
+}
+
 /// The machine list, in a stable order: this computer, the ssh config's
 /// machines in their order, then tailnet machines it doesn't cover.
 pub async fn discover() -> Vec<Machine> {
+    let list = List::load();
     let mut out = Vec::new();
-    if std::env::var_os("ROUNDS_NO_LOCAL").is_none_or(|v| v.is_empty()) {
+    if local_shown(&list) {
         out.push(local());
     }
     let scan = hosts::scan();
@@ -133,7 +235,23 @@ pub async fn discover() -> Vec<Machine> {
         None
     };
     out.extend(from_hosts(tailscale::merge(&config, tailnet.as_ref())));
-    out
+    with_list(out, &list)
+}
+
+/// Add the machines you added, and leave out the ones you hid.
+pub fn with_list(mut found: Vec<Machine>, list: &List) -> Vec<Machine> {
+    found.retain(|m| m.source == Source::Local || !list.hidden.contains(&m.name));
+    for e in &list.added {
+        if found.iter().any(|m| m.name == e.name) {
+            continue;
+        }
+        let Ok(a) = Address::parse(&e.address) else { continue };
+        found.push(
+            Machine::new(e.name.clone(), Target::Ssh(a.dest()), e.address.clone())
+                .with_source(Source::Added(e.address.clone())),
+        );
+    }
+    found
 }
 
 /// Turn the merged host list into machines. Tailnet-only machines are listed
@@ -154,7 +272,11 @@ pub fn from_hosts(hosts: Vec<Host>) -> Vec<Machine> {
             name = format!("{}-2", h.alias);
             taken.insert(name.clone());
         }
-        let mut m = Machine::new(name, Target::Ssh(h.dest().to_string()), note_for(&h));
+        let source = match &h.source {
+            Some(p) => Source::Config(p.clone()),
+            None => Source::Tailnet,
+        };
+        let mut m = Machine::new(name, Target::Ssh(h.dest().to_string()), note_for(&h)).with_source(source);
         if let Some(d) = &h.device {
             m.portable = !d.os.eq_ignore_ascii_case("linux");
             if !d.online {
@@ -220,5 +342,25 @@ mod tests {
         assert_eq!(ms[3].state, State::Offline("offline".into()));
         assert!(!ms[3].probeable() && ms[2].probeable());
         assert!(ms[4].portable && !ms[3].portable);
+    }
+
+    #[test]
+    fn your_list_adds_and_hides_machines() {
+        let dir = std::env::temp_dir().join(format!("rounds-wl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("machines");
+        std::fs::write(&path, "pi pi@10.0.0.7\n-web\n-local\nnas nas.lan\n").unwrap();
+        let list = List::at(Some(path));
+        let found = vec![
+            Machine::new("local", Target::Local, "this computer").with_source(Source::Local),
+            Machine::new("web", Target::Ssh("web".into()), "").with_source(Source::Config("/c".into())),
+            Machine::new("nas", Target::Ssh("nas".into()), "").with_source(Source::Config("/c".into())),
+        ];
+        let got = with_list(found, &list);
+        let names: Vec<_> = got.iter().map(|m| m.name.as_str()).collect();
+        // web is hidden, local always stays here, nas is already found.
+        assert_eq!(names, ["local", "nas", "pi"]);
+        assert_eq!(got[2].source, Source::Added("pi@10.0.0.7".into()));
+        std::fs::remove_dir_all(dir).ok();
     }
 }

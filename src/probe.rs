@@ -30,6 +30,14 @@ pub enum Target {
     Ssh(String),
 }
 
+/// What kind of failure, for the fix rounds can offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailKind {
+    Login,
+    NewHostKey,
+    Other,
+}
+
 /// Why a machine couldn't be checked, in words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
@@ -37,11 +45,17 @@ pub struct Failure {
     pub explain: String,
     /// A changed host key: possibly someone in the middle.
     pub serious: bool,
+    pub kind: FailKind,
 }
 
 impl Failure {
     fn new(title: &str, explain: &str) -> Self {
-        Self { title: title.into(), explain: explain.into(), serious: false }
+        Self { title: title.into(), explain: explain.into(), serious: false, kind: FailKind::Other }
+    }
+
+    fn kind(mut self, kind: FailKind) -> Self {
+        self.kind = kind;
+        self
     }
 }
 
@@ -54,19 +68,22 @@ pub fn explain_ssh_error(stderr: &str) -> Failure {
             title: "Its host key has changed".into(),
             explain: "ssh refused to connect because this machine's identity is different from last time. That's expected after a reinstall, but it can also mean someone is in the way. If you know why it changed, remove the old key with `ssh-keygen -R <host>`, then press s to connect and check the new one.".into(),
             serious: true,
+            kind: FailKind::Other,
         };
     }
     if e.contains("host key verification failed") {
         return Failure::new(
             "Its host key isn't trusted yet",
-            "This computer hasn't connected to this machine before. Press s to connect once and check its fingerprint; after that, rounds can check it in the background.",
-        );
+            "This computer hasn't connected to this machine before, so ssh doesn't know it yet. Press f to connect once and check its fingerprint; after that, rounds can check it in the background.",
+        )
+        .kind(FailKind::NewHostKey);
     }
     if e.contains("permission denied") || e.contains("too many authentication failures") {
         return Failure::new(
             "Needs a login",
-            "rounds checks in the background, so it can't type a password. Press s to log in once: rounds reuses that login for its checks until you quit. To skip this for good, add your SSH key to the machine.",
-        );
+            "rounds checks in the background, so it can't type a password. Press f to set up your SSH key on the machine, so it never asks again. Or press s to log in once: rounds reuses that login for 15 minutes.",
+        )
+        .kind(FailKind::Login);
     }
     if e.contains("could not resolve hostname") || e.contains("name or service not known") {
         return Failure::new(

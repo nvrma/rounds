@@ -12,9 +12,7 @@ pub const TEXT: Color = Color::Reset;
 pub const SECONDARY: Color = Color::Indexed(7);
 /// Selected row: the theme's own selection grey.
 pub const ROW_SEL: Color = Color::Indexed(8);
-/// Pane borders.
-pub const RULE: Color = Color::Indexed(8);
-/// The focused pane's top rule, and popups.
+/// Popup borders.
 pub const FOCUS_RULE: Color = Color::Indexed(4);
 /// Only on what can be acted on right now: key hints, the selected name.
 pub const LIVE: Color = Color::Indexed(3);
@@ -29,6 +27,11 @@ pub fn st(c: Color) -> Style {
 /// Tertiary text: the foreground, dimmed by the terminal.
 pub fn faint() -> Style {
     Style::new().fg(TEXT).add_modifier(Modifier::DIM)
+}
+
+/// A key drawn as a keycap, in the terminal's own reverse video.
+pub fn keycap() -> Style {
+    Style::new().fg(SECONDARY).add_modifier(Modifier::REVERSED | Modifier::BOLD)
 }
 
 pub fn meta() -> Style {
@@ -74,17 +77,4 @@ pub fn tab_for(name: &str) -> Color {
         h = h.wrapping_mul(0x0100_0193);
     }
     TABS[(h % TABS.len() as u32) as usize]
-}
-
-/// Letter-spaced uppercase pane titles.
-pub fn tracked(s: &str) -> String {
-    let up = s.to_uppercase();
-    let mut out = String::with_capacity(up.len() * 2);
-    for (i, c) in up.chars().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        out.push(c);
-    }
-    out
 }
