@@ -3,9 +3,17 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # A release published on GitHub builds its binaries too.
+  release:
+    types: [published]
 
 permissions:
   contents: write
+
+# A release made on GitHub also pushes its tag, so only one build runs per version.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
