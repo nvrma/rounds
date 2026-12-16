@@ -1,0 +1,883 @@
+//! Turns what the probe printed into a list of problems.
+//!
+//! Everything here is plain parsing with no I/O, so every check is tested
+//! against real output from Linux and macOS.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// How much a problem needs you. Ordered: `Critical` sorts last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Info,
+    Warning,
+    Critical,
+}
+
+impl Severity {
+    pub fn word(self) -> &'static str {
+        match self {
+            Severity::Critical => "needs you now",
+            Severity::Warning => "needs you soon",
+            Severity::Info => "good to know",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    Disk,
+    Updates,
+    Reboot,
+    Service,
+    Container,
+    Certificate,
+    Connection,
+}
+
+impl Check {
+    pub fn label(self) -> &'static str {
+        match self {
+            Check::Disk => "disk",
+            Check::Updates => "updates",
+            Check::Reboot => "reboot",
+            Check::Service => "service",
+            Check::Container => "container",
+            Check::Certificate => "certificate",
+            Check::Connection => "connection",
+        }
+    }
+}
+
+/// A command that puts a problem right. Shown in full before it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fix {
+    pub command: String,
+    /// What the command does, in a sentence.
+    pub what: String,
+    /// Takes the machine or a service away for a while (a reboot, say).
+    pub disruptive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// Stable within a machine, for ignoring it: `disk:/`, `svc:nginx.service`.
+    pub key: String,
+    pub severity: Severity,
+    pub check: Check,
+    pub title: String,
+    pub detail: String,
+    /// What it means and what to do, in plain words.
+    pub explain: String,
+    /// Read-only command that shows more, run when you open the details.
+    pub look: Option<String>,
+    pub fix: Option<Fix>,
+}
+
+impl Problem {
+    pub(crate) fn new(key: impl Into<String>, severity: Severity, check: Check, title: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            severity,
+            check,
+            title: title.into(),
+            detail: String::new(),
+            explain: String::new(),
+            look: None,
+            fix: None,
+        }
+    }
+
+    pub(crate) fn detail(mut self, s: impl Into<String>) -> Self {
+        self.detail = s.into();
+        self
+    }
+
+    pub(crate) fn explain(mut self, s: impl Into<String>) -> Self {
+        self.explain = s.into();
+        self
+    }
+
+    pub(crate) fn look(mut self, cmd: impl Into<String>) -> Self {
+        self.look = Some(cmd.into());
+        self
+    }
+
+    pub(crate) fn fix(mut self, command: impl Into<String>, what: impl Into<String>) -> Self {
+        self.fix = Some(Fix { command: command.into(), what: what.into(), disruptive: false });
+        self
+    }
+
+    pub(crate) fn disruptive(mut self) -> Self {
+        if let Some(f) = &mut self.fix {
+            f.disruptive = true;
+        }
+        self
+    }
+}
+
+/// The probe's output, split into sections.
+#[derive(Debug, Default, Clone)]
+pub struct Report {
+    sections: HashMap<String, Vec<String>>,
+    /// The probe ran to the end.
+    pub complete: bool,
+}
+
+impl Report {
+    pub fn parse(out: &str) -> Self {
+        let mut r = Report::default();
+        let mut current: Option<String> = None;
+        for line in out.lines() {
+            if let Some(name) = line.strip_prefix("@@") {
+                let name = name.trim().to_string();
+                if name == "end" {
+                    r.complete = true;
+                    current = None;
+                } else {
+                    r.sections.entry(name.clone()).or_default();
+                    current = Some(name);
+                }
+                continue;
+            }
+            if let Some(c) = &current {
+                r.sections.entry(c.clone()).or_default().push(line.to_string());
+            }
+        }
+        r
+    }
+
+    fn lines(&self, section: &str) -> &[String] {
+        self.sections.get(section).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// `key=value` lines of a section. Later lines win; `has` collects.
+    fn values(&self, section: &str) -> BTreeMap<String, String> {
+        let mut m = BTreeMap::new();
+        for l in self.lines(section) {
+            if let Some((k, v)) = l.split_once('=') {
+                m.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+        m
+    }
+
+    /// `kind|a|b|...` lines of a section with this kind, split.
+    fn rows<'a>(&'a self, section: &str, kind: &'a str) -> impl Iterator<Item = Vec<&'a str>> + 'a {
+        self.lines(section).iter().filter_map(move |l| {
+            let mut parts: Vec<&str> = l.split('|').collect();
+            (parts.first() == Some(&kind)).then(|| {
+                parts.remove(0);
+                parts
+            })
+        })
+    }
+
+    /// Commands found on the machine (`has=apt-get` lines).
+    pub fn has(&self, cmd: &str) -> bool {
+        self.lines("os").iter().any(|l| l.strip_prefix("has=") == Some(cmd))
+    }
+
+    pub fn system(&self) -> System {
+        let v = self.values("os");
+        let num = |k: &str| v.get(k).and_then(|s| s.parse::<i64>().ok());
+        System {
+            kernel: v.get("kernel").cloned().unwrap_or_default(),
+            id: v.get("id").cloned().unwrap_or_default(),
+            like: v.get("like").cloned().unwrap_or_default(),
+            pretty: v.get("pretty").cloned().unwrap_or_default(),
+            host: v.get("host").cloned().unwrap_or_default(),
+            now: num("now"),
+            boot: num("boot").filter(|b| *b > 0),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct System {
+    pub kernel: String,
+    pub id: String,
+    pub like: String,
+    pub pretty: String,
+    pub host: String,
+    pub now: Option<i64>,
+    pub boot: Option<i64>,
+}
+
+impl System {
+    pub fn is_mac(&self) -> bool {
+        self.kernel == "Darwin"
+    }
+
+    /// `Ubuntu 24.04.1 LTS`, or the kernel when nothing better is known.
+    pub fn name(&self) -> &str {
+        if self.pretty.trim().is_empty() { &self.kernel } else { &self.pretty }
+    }
+
+    pub fn uptime(&self) -> Option<String> {
+        Some(span(self.now? - self.boot?))
+    }
+}
+
+/// `3d`, `5h`, `12m`.
+pub fn span(secs: i64) -> String {
+    match secs.max(0) {
+        s @ 0..3600 => format!("{}m", s / 60),
+        s @ 3600..86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+/// Every problem the report shows, most urgent first. `now` is Unix time
+/// on this computer, used when the machine didn't say its own.
+pub fn problems(r: &Report, now: i64) -> Vec<Problem> {
+    let sys = r.system();
+    let now = sys.now.unwrap_or(now);
+    let mut out = Vec::new();
+    out.extend(disks(r));
+    out.extend(updates(r, now));
+    out.extend(reboot(r, &sys, now));
+    out.extend(services(r));
+    out.extend(containers(r));
+    out.extend(certificates(r, now));
+    if !r.complete {
+        out.push(
+            Problem::new("probe", Severity::Warning, Check::Connection, "The check stopped part way")
+                .explain("The machine stopped answering before every check had run, so this list may be missing things. Press r to check again."),
+        );
+    }
+    out.sort_by_key(|p| std::cmp::Reverse(p.severity));
+    out
+}
+
+// -------------------------------------------------------------------- disk
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    pub fs: String,
+    pub size_k: u64,
+    pub avail_k: u64,
+    pub percent: u8,
+    pub mount: String,
+}
+
+/// One line of `df -P -k`. The file system and the mount point may both
+/// contain spaces, so the line is read around the `NN%` column.
+fn parse_df(line: &str) -> Option<Mount> {
+    let t: Vec<&str> = line.split_whitespace().collect();
+    let i = t.iter().position(|w| w.len() > 1 && w.ends_with('%') && w[..w.len() - 1].parse::<u8>().is_ok())?;
+    if i < 4 || i + 1 >= t.len() {
+        return None;
+    }
+    Some(Mount {
+        fs: t[..i - 3].join(" "),
+        size_k: t[i - 3].parse().ok()?,
+        avail_k: t[i - 1].parse().ok()?,
+        percent: t[i].trim_end_matches('%').parse().ok()?,
+        mount: t[i + 1..].join(" "),
+    })
+}
+
+const PSEUDO_FS: [&str; 14] = [
+    "tmpfs", "devtmpfs", "overlay", "squashfs", "udev", "devfs", "efivarfs", "none", "shm", "nsfs", "proc", "sysfs",
+    "cgroup", "cgroup2",
+];
+const SKIP_MOUNTS: [&str; 7] = ["/snap/", "/run", "/sys", "/proc", "/dev", "/var/lib/docker/", "/private/var/vm"];
+
+/// The disks worth watching: real file systems of 1 GiB or more. On macOS the
+/// sealed system volume is read-only, and the data volume is what fills up,
+/// so that one stands for `/`.
+pub fn mounts(r: &Report) -> Vec<Mount> {
+    let all: Vec<Mount> = r.lines("disk").iter().filter_map(|l| parse_df(l)).collect();
+    let mac_data = all.iter().any(|m| m.mount == "/System/Volumes/Data");
+    let mut out: Vec<Mount> = all
+        .into_iter()
+        .filter(|m| !PSEUDO_FS.contains(&m.fs.as_str()) && !m.fs.starts_with("map ") && !m.fs.starts_with("/dev/loop"))
+        .filter(|m| !SKIP_MOUNTS.iter().any(|p| m.mount == p.trim_end_matches('/') || m.mount.starts_with(p)))
+        .filter(|m| !(mac_data && m.mount == "/"))
+        .filter(|m| m.mount == "/System/Volumes/Data" || !m.mount.starts_with("/System/Volumes/"))
+        .filter(|m| m.size_k >= 1024 * 1024)
+        .map(|mut m| {
+            if m.mount == "/System/Volumes/Data" {
+                m.mount = "/".into();
+            }
+            m
+        })
+        .collect();
+    let mut seen = BTreeSet::new();
+    out.retain(|m| seen.insert(m.mount.clone()));
+    out
+}
+
+/// `1.2 GB`, from KiB.
+pub fn size(k: u64) -> String {
+    let b = k as f64 * 1024.0;
+    if b >= 1e12 {
+        format!("{:.1} TB", b / 1e12)
+    } else if b >= 1e9 {
+        format!("{:.1} GB", b / 1e9)
+    } else {
+        format!("{:.0} MB", b / 1e6)
+    }
+}
+
+/// The cleanup that is always safe: package caches, old logs and image
+/// layers no container uses. Only for the disk those live on.
+fn cleanup(r: &Report) -> Option<String> {
+    let mut steps = Vec::new();
+    if r.has("apt-get") {
+        steps.push("sudo apt-get clean".to_string());
+    } else if r.has("dnf") {
+        steps.push("sudo dnf clean packages".to_string());
+    } else if r.has("pacman") {
+        steps.push("sudo pacman -Sc --noconfirm".to_string());
+    }
+    if r.has("journalctl") {
+        steps.push("sudo journalctl --vacuum-size=200M".to_string());
+    }
+    if let Some(engine) = engine(r) {
+        steps.push(format!("{engine} image prune -f"));
+    }
+    (!steps.is_empty()).then(|| steps.join(" && "))
+}
+
+fn disks(r: &Report) -> Vec<Problem> {
+    let mac = r.system().is_mac();
+    let mut out = Vec::new();
+    for m in mounts(r) {
+        let severity = match m.percent {
+            95.. => Severity::Critical,
+            88.. => Severity::Warning,
+            _ => continue,
+        };
+        let mut p = Problem::new(format!("disk:{}", m.mount), severity, Check::Disk, format!("{} is {}% full", m.mount, m.percent))
+            .detail(format!("{} free of {}", size(m.avail_k), size(m.size_k)))
+            .explain(format!(
+                "The disk mounted at {} has {} left. When it fills up, databases, logs and updates start failing. The details show which folders take the most space.",
+                m.mount,
+                size(m.avail_k)
+            ))
+            .look(format!(
+                "{{ sudo -n du -xh -d 1 {mnt} 2>/dev/null || du -xh -d 1 {mnt} 2>/dev/null; }} | sort -rh | head -20",
+                mnt = shell_quote(&m.mount)
+            ));
+        if !mac
+            && (m.mount == "/" || m.mount == "/var")
+            && let Some(cmd) = cleanup(r)
+        {
+            p = p.fix(cmd, "Clears the package cache, trims system logs to 200 MB and removes container image layers no container uses. Nothing else is deleted.");
+        }
+        out.push(p);
+    }
+    out
+}
+
+// ----------------------------------------------------------------- updates
+
+struct Manager {
+    name: &'static str,
+    label: &'static str,
+    fix: &'static str,
+    /// Its updates are mostly security fixes even when not marked.
+    security_by_default: bool,
+}
+
+const MANAGERS: [Manager; 6] = [
+    Manager {
+        name: "apt",
+        label: "",
+        fix: "sudo apt-get update && sudo apt-get -y --with-new-pkgs upgrade",
+        security_by_default: false,
+    },
+    Manager { name: "dnf", label: "", fix: "sudo dnf -y upgrade", security_by_default: false },
+    Manager { name: "pacman", label: "", fix: "sudo pacman -Syu --noconfirm", security_by_default: false },
+    Manager { name: "apk", label: "", fix: "sudo apk upgrade", security_by_default: false },
+    Manager {
+        name: "softwareupdate",
+        label: "macOS ",
+        fix: "sudo softwareupdate --install --all",
+        security_by_default: true,
+    },
+    Manager { name: "brew", label: "Homebrew ", fix: "brew upgrade", security_by_default: false },
+];
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn updates(r: &Report, now: i64) -> Vec<Problem> {
+    let mut out = Vec::new();
+    let fetched: HashMap<&str, i64> =
+        r.rows("updates", "fetched").filter_map(|p| Some((*p.first()?, p.get(1)?.parse().ok()?))).collect();
+    for m in &MANAGERS {
+        let pkgs: Vec<(&str, &str)> = r
+            .rows("updates", "pkg")
+            .filter(|p| p.first() == Some(&m.name))
+            .filter_map(|p| Some((*p.get(1)?, p.get(2).copied().unwrap_or_default())))
+            .collect();
+        let age_days = fetched.get(m.name).map(|t| (now - t) / 86_400);
+        if pkgs.is_empty() {
+            // apt only knows what its last `apt update` saw.
+            if let Some(d) = age_days.filter(|d| *d >= 7) {
+                out.push(
+                    Problem::new(format!("updates:{}:stale", m.name), Severity::Info, Check::Updates, "Package lists are out of date")
+                        .detail(format!("last refreshed {d} days ago"))
+                        .explain("This machine hasn't looked for updates in a while, so rounds can't tell whether security updates are waiting. Refreshing the lists changes nothing else.")
+                        .fix("sudo apt-get update", "Downloads the latest package lists. Nothing is installed."),
+                );
+            }
+            continue;
+        }
+        let security = if m.security_by_default {
+            pkgs.len()
+        } else if m.name == "dnf" {
+            r.rows("updates", "sec").filter(|p| p.first() == Some(&"dnf")).count().min(pkgs.len())
+        } else {
+            pkgs.iter().filter(|(_, info)| info.to_ascii_lowercase().contains("security")).count()
+        };
+        let (severity, title) = if m.name == "softwareupdate" {
+            let t = if pkgs.len() == 1 {
+                pkgs[0].0.to_string()
+            } else {
+                plural(pkgs.len(), "macOS update", "macOS updates")
+            };
+            (Severity::Warning, t)
+        } else if security > 0 {
+            let mut t = plural(security, "security update", "security updates");
+            if pkgs.len() > security {
+                t.push_str(&format!(" ({} in all)", pkgs.len()));
+            }
+            (Severity::Warning, t)
+        } else {
+            (Severity::Info, plural(pkgs.len(), &format!("{}update", m.label), &format!("{}updates", m.label)))
+        };
+        let names: Vec<&str> = pkgs.iter().map(|(n, _)| *n).collect();
+        let shown = names.iter().take(8).copied().collect::<Vec<_>>().join(", ");
+        let more = if names.len() > 8 { format!(" and {} more", names.len() - 8) } else { String::new() };
+        let mut explain = format!("Waiting to install: {shown}{more}.");
+        if let Some(d) = age_days.filter(|d| *d >= 3) {
+            explain.push_str(&format!(" The package lists were last refreshed {d} days ago, so there may be more."));
+        }
+        if m.name == "softwareupdate" {
+            explain.push_str(" Some macOS updates restart the computer when they finish.");
+        }
+        let what = match m.name {
+            "brew" => "Upgrades every outdated Homebrew package.",
+            "softwareupdate" => "Installs every waiting macOS update.",
+            _ => "Refreshes the package lists and installs every waiting update.",
+        };
+        out.push(
+            Problem::new(format!("updates:{}", m.name), severity, Check::Updates, title)
+                .detail(shown.clone() + &more)
+                .explain(explain)
+                .fix(m.fix, what),
+        );
+    }
+    out
+}
+
+fn reboot(r: &Report, sys: &System, now: i64) -> Option<Problem> {
+    let v = r.values("reboot");
+    if v.get("needed").map(String::as_str) != Some("yes") {
+        return None;
+    }
+    let why: Vec<&str> = r.lines("reboot").iter().filter_map(|l| l.strip_prefix("why=")).collect();
+    let up = sys.boot.map(|b| format!("up {}", span(now - b)));
+    let detail = match (why.is_empty(), up) {
+        (false, Some(u)) => format!("{} · {u}", why.join(", ")),
+        (false, None) => why.join(", "),
+        (true, Some(u)) => u,
+        (true, None) => String::new(),
+    };
+    Some(
+        Problem::new("reboot", Severity::Warning, Check::Reboot, "Needs a reboot")
+            .detail(detail)
+            .explain("Updates to the kernel or core libraries only take effect after a restart. Until then, the machine still runs the old code. A reboot takes it offline for a minute or two.")
+            .fix("sudo reboot", "Restarts the machine now. Everything on it stops until it's back, usually in a minute or two.")
+            .disruptive(),
+    )
+}
+
+// ---------------------------------------------------------------- services
+
+fn services(r: &Report) -> Vec<Problem> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for p in r.rows("services", "svc") {
+        let (Some(kind), Some(unit)) = (p.first().copied(), p.get(1).copied()) else { continue };
+        let desc = p.get(2).copied().unwrap_or_default();
+        if unit.is_empty() || !seen.insert(unit.to_string()) {
+            continue;
+        }
+        let q = shell_quote(unit);
+        let problem = match kind {
+            "failed" => Problem::new(format!("svc:{unit}"), Severity::Critical, Check::Service, format!("{unit} failed"))
+                .detail(desc)
+                .explain("This service stopped with an error and isn't running. The details show its last log lines, which usually say why.")
+                .look(format!("systemctl status --no-pager --full --lines=40 -- {q}"))
+                .fix(format!("sudo systemctl restart -- {q}"), "Starts the service again. If the cause is still there, it fails again and the logs say why."),
+            "restarting" => Problem::new(format!("svc:{unit}"), Severity::Critical, Check::Service, format!("{unit} keeps restarting"))
+                .detail(desc)
+                .explain("This service crashes and systemd keeps starting it again. The details show its last log lines, which usually say why.")
+                .look(format!("systemctl status --no-pager --full --lines=40 -- {q}"))
+                .fix(format!("sudo systemctl restart -- {q}"), "Restarts the service cleanly. If it still crashes, the logs say why."),
+            "brew" => Problem::new(format!("svc:{unit}"), Severity::Critical, Check::Service, format!("{unit} failed"))
+                .detail("Homebrew service")
+                .explain("This Homebrew service exited with an error and isn't running.")
+                .look(format!("brew services info {q}"))
+                .fix(format!("brew services restart {q}"), "Starts the Homebrew service again."),
+            _ => continue,
+        };
+        out.push(problem);
+    }
+    out
+}
+
+// -------------------------------------------------------------- containers
+
+/// The container command the probe could use, as you'd type it yourself.
+fn engine(r: &Report) -> Option<String> {
+    let e = r.values("containers").get("engine")?.clone();
+    Some(if e.starts_with("sudo") { "sudo docker".into() } else { e })
+}
+
+/// `Exited (137) 3 hours ago` → 137.
+fn exit_code(status: &str) -> Option<i32> {
+    let s = status.strip_prefix("Exited (")?;
+    s[..s.find(')')?].parse().ok()
+}
+
+fn containers(r: &Report) -> Vec<Problem> {
+    let mut out = Vec::new();
+    if r.values("containers").get("access").map(String::as_str) == Some("denied") {
+        out.push(
+            Problem::new("ctr:access", Severity::Info, Check::Container, "Can't see the containers")
+                .detail("no permission to use Docker")
+                .explain("Docker runs here, but your account on this machine isn't allowed to use it, so rounds can't check the containers. Add the account to the docker group (which gives it root-level access) or allow `sudo docker` without a password."),
+        );
+    }
+    let Some(engine) = engine(r) else { return out };
+    for p in r.rows("containers", "ctr") {
+        let [name, state, status, image, ..] = p[..] else { continue };
+        let q = shell_quote(name);
+        let base = |sev, title: String| {
+            Problem::new(format!("ctr:{name}"), sev, Check::Container, title)
+                .detail(format!("{image} · {status}"))
+                .look(format!("{engine} logs --tail 60 {q} 2>&1"))
+                .fix(
+                    format!("{engine} restart {q}"),
+                    "Restarts the container. If the cause is still there, the logs say why.",
+                )
+        };
+        let problem = if state == "restarting" {
+            base(Severity::Critical, format!("{name} keeps restarting")).explain(
+                "This container crashes and Docker keeps starting it again. The details show its last log lines.",
+            )
+        } else if status.contains("(unhealthy)") {
+            base(Severity::Critical, format!("{name} is unhealthy"))
+                .explain("The container is running, but its own health check says it isn't working.")
+        } else if state == "dead" {
+            base(Severity::Warning, format!("{name} is dead"))
+                .explain("Docker couldn't stop or remove this container cleanly.")
+        } else if state == "exited" {
+            match exit_code(status) {
+                Some(0 | 130 | 143) | None => continue,
+                Some(137) => base(Severity::Warning, format!("{name} was killed")).explain(
+                    "The container was killed (exit code 137). That usually means it ran out of memory, or didn't stop in time when asked to.",
+                ),
+                Some(code) => base(Severity::Warning, format!("{name} stopped with an error"))
+                    .explain(format!("The container exited with code {code}. The details show its last log lines.")),
+            }
+        } else {
+            continue;
+        };
+        out.push(problem);
+    }
+    out
+}
+
+// ------------------------------------------------------------ certificates
+
+/// openssl's `notAfter`: `Mar  1 12:00:00 2027 GMT`.
+fn parse_openssl_date(s: &str) -> Option<i64> {
+    let norm = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    chrono::NaiveDateTime::parse_from_str(&norm, "%b %d %H:%M:%S %Y GMT").ok().map(|t| t.and_utc().timestamp())
+}
+
+/// The common name from a subject, in OpenSSL 3 (`CN = a.com`), 1.1
+/// (`CN=a.com`) or LibreSSL (`/CN=a.com`) form.
+fn common_name(subject: &str) -> Option<String> {
+    let i = subject.find("CN")?;
+    let rest = subject[i + 2..].trim_start().strip_prefix('=')?.trim_start();
+    let end = rest.find([',', '/']).unwrap_or(rest.len());
+    let cn = rest[..end].trim();
+    (!cn.is_empty()).then(|| cn.to_string())
+}
+
+fn certificates(r: &Report, now: i64) -> Vec<Problem> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for p in r.rows("certs", "cert") {
+        let [path, end, subject, ..] = p[..] else { continue };
+        let Some(end) = parse_openssl_date(end) else { continue };
+        let name = common_name(subject).unwrap_or_else(|| path.to_string());
+        if !seen.insert((name.clone(), end)) {
+            continue;
+        }
+        let expired = end <= now;
+        // Whole days, rounded: a certificate made for 3 days reads "in 3 days".
+        let days = (end - now + 43_200).div_euclid(86_400);
+        let severity = match days {
+            ..=7 => Severity::Critical,
+            8..=21 => Severity::Warning,
+            _ => continue,
+        };
+        let title = match days {
+            _ if expired => format!("Certificate for {name} expired"),
+            0 => format!("Certificate for {name} expires today"),
+            d => format!("Certificate for {name} expires in {}", plural(d as usize, "day", "days")),
+        };
+        let when =
+            chrono::DateTime::from_timestamp(end, 0).map(|t| t.format("%-d %b %Y").to_string()).unwrap_or_default();
+        let detail = match (now - end) / 86_400 {
+            _ if !expired => format!("{when} · {path}"),
+            0 => format!("today · {path}"),
+            ago => format!("{} ago · {path}", plural(ago as usize, "day", "days")),
+        };
+        let look = if path == "port 443" {
+            "openssl s_client -connect 127.0.0.1:443 </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates".to_string()
+        } else {
+            let q = shell_quote(path);
+            format!(
+                "sudo -n openssl x509 -noout -subject -issuer -dates -in {q} 2>/dev/null || openssl x509 -noout -subject -issuer -dates -in {q}"
+            )
+        };
+        let mut problem = Problem::new(format!("cert:{path}"), severity, Check::Certificate, title)
+            .detail(detail)
+            .explain("Once a certificate expires, browsers and apps refuse to connect. Certificates normally renew on their own weeks before this, so renewal is probably failing here.")
+            .look(look);
+        if let Some(cert) = path.strip_prefix("/etc/letsencrypt/live/").and_then(|p| p.split('/').next()) {
+            problem = problem.fix(
+                format!("sudo certbot renew --cert-name {}", shell_quote(cert)),
+                "Asks Let's Encrypt for a fresh certificate now. If renewal is broken, certbot says why.",
+            );
+        } else if path.contains("/caddy/") {
+            problem =
+                problem.fix("sudo systemctl reload caddy", "Reloads Caddy, which renews certificates that are due.");
+        }
+        out.push(problem);
+    }
+    out
+}
+
+/// Quote for a POSIX shell: plain words stay as they are.
+pub fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./@:+=,".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_400_000; // 16 Dec 2026
+
+    fn report(s: &str) -> Report {
+        Report::parse(&format!("{s}\n@@end\n"))
+    }
+
+    fn keys(ps: &[Problem]) -> Vec<&str> {
+        ps.iter().map(|p| p.key.as_str()).collect()
+    }
+
+    #[test]
+    fn splits_sections() {
+        let r = Report::parse("@@os\nkernel=Linux\nhas=apt-get\nnow=5\n@@disk\nx\n");
+        assert!(!r.complete);
+        assert_eq!(r.system().kernel, "Linux");
+        assert!(r.has("apt-get") && !r.has("dnf"));
+        assert_eq!(r.lines("disk"), ["x"]);
+        let ps = problems(&r, NOW);
+        assert_eq!(keys(&ps), ["probe"]);
+        assert!(problems(&report("@@os\nkernel=Linux"), NOW).is_empty());
+    }
+
+    #[test]
+    fn linux_disks() {
+        let r = report(
+            "@@os\nkernel=Linux\nhas=apt-get\nhas=journalctl\n@@disk\n\
+             tmpfs 16473156 16 16473140 1% /dev/shm\n\
+             /dev/vda 41152736 39880000 1272736 97% /\n\
+             /dev/sdb1 976284628 860000000 116284628 89% /mnt/media disk\n\
+             /dev/sdc 338212 307216 24212 93% /opt/small\n\
+             /dev/loop3 66000000 66000000 0 100% /snap/core/1\n\
+             overlay 41152736 39880000 1272736 97% /var/lib/docker/overlay2/abc/merged\n\
+             /dev/sdd 100000000 10000000 90000000 10% /srv",
+        );
+        let ps = problems(&r, NOW);
+        assert_eq!(keys(&ps), ["disk:/", "disk:/mnt/media disk"]);
+        assert_eq!(ps[0].severity, Severity::Critical);
+        assert_eq!(ps[0].title, "/ is 97% full");
+        assert_eq!(ps[0].detail, "1.3 GB free of 42.1 GB");
+        assert_eq!(ps[0].fix.as_ref().unwrap().command, "sudo apt-get clean && sudo journalctl --vacuum-size=200M");
+        assert_eq!(ps[1].severity, Severity::Warning);
+        assert!(ps[1].fix.is_none());
+        assert!(ps[1].look.as_ref().unwrap().contains("'/mnt/media disk'"));
+    }
+
+    #[test]
+    fn mac_disks_use_the_data_volume() {
+        let r = report(
+            "@@os\nkernel=Darwin\n@@disk\n\
+             /dev/disk3s1s1 482797652 10000000 30000000 25% /\n\
+             devfs 199 199 0 100% /dev\n\
+             /dev/disk3s6 482797652 2097152 30000000 7% /System/Volumes/VM\n\
+             /dev/disk3s5 482797652 440000000 30000000 94% /System/Volumes/Data\n\
+             map auto_home 0 0 0 100% /System/Volumes/Data/home",
+        );
+        let m = mounts(&r);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].mount, "/");
+        assert_eq!(m[0].percent, 94);
+        let ps = problems(&r, NOW);
+        assert_eq!(ps[0].title, "/ is 94% full");
+        assert!(ps[0].fix.is_none(), "no cleanup command on macOS");
+    }
+
+    #[test]
+    fn apt_updates() {
+        let r = report(&format!(
+            "@@os\nkernel=Linux\n@@updates\nfetched|apt|{}\n\
+             pkg|apt|openssl|3.0.13-0ubuntu3.5 Ubuntu:24.04/noble-security [amd64]\n\
+             pkg|apt|libssl3t64|3.0.13-0ubuntu3.5 Ubuntu:24.04/noble-security, Ubuntu:24.04/noble-updates [amd64]\n\
+             pkg|apt|vim|2:9.1.0016-1ubuntu7.6 Ubuntu:24.04/noble-updates [amd64]",
+            NOW - 5 * 86_400
+        ));
+        let ps = problems(&r, NOW);
+        assert_eq!(keys(&ps), ["updates:apt"]);
+        assert_eq!(ps[0].severity, Severity::Warning);
+        assert_eq!(ps[0].title, "2 security updates (3 in all)");
+        assert_eq!(ps[0].detail, "openssl, libssl3t64, vim");
+        assert!(ps[0].explain.contains("5 days ago"));
+        assert!(ps[0].fix.as_ref().unwrap().command.starts_with("sudo apt-get update && "));
+    }
+
+    #[test]
+    fn plain_updates_are_info_and_stale_lists_are_noticed() {
+        let r =
+            report("@@updates\npkg|apt|vim|2:9.1 Ubuntu:24.04/noble-updates [amd64]\npkg|brew|git|\npkg|brew|node|");
+        let ps = problems(&r, NOW);
+        let titles: Vec<_> = ps.iter().map(|p| (p.title.as_str(), p.severity)).collect();
+        assert_eq!(titles, [("1 update", Severity::Info), ("2 Homebrew updates", Severity::Info)]);
+
+        let stale = report(&format!("@@updates\nfetched|apt|{}", NOW - 30 * 86_400));
+        let ps = problems(&stale, NOW);
+        assert_eq!(keys(&ps), ["updates:apt:stale"]);
+        assert_eq!(ps[0].detail, "last refreshed 30 days ago");
+        assert!(problems(&report(&format!("@@updates\nfetched|apt|{}", NOW - 3600)), NOW).is_empty());
+    }
+
+    #[test]
+    fn dnf_and_macos_updates() {
+        let r = report(
+            "@@updates\npkg|dnf|kernel.x86_64|updates\npkg|dnf|curl.x86_64|updates\nsec|dnf|curl-8.6-1.fc40.x86_64",
+        );
+        assert_eq!(problems(&r, NOW)[0].title, "1 security update (2 in all)");
+        let r = report("@@updates\npkg|softwareupdate|macOS Sequoia 15.2|");
+        let p = &problems(&r, NOW)[0];
+        assert_eq!((p.title.as_str(), p.severity), ("macOS Sequoia 15.2", Severity::Warning));
+        assert!(p.fix.as_ref().unwrap().command.contains("softwareupdate"));
+    }
+
+    #[test]
+    fn reboot_needed() {
+        let r = report(&format!(
+            "@@os\nnow={NOW}\nboot={}\n@@reboot\nneeded=yes\nwhy=linux-image-6.8.0-50-generic\nwhy=libc6",
+            NOW - 40 * 86_400
+        ));
+        let ps = problems(&r, NOW);
+        assert_eq!(ps[0].title, "Needs a reboot");
+        assert_eq!(ps[0].detail, "linux-image-6.8.0-50-generic, libc6 · up 40d");
+        assert!(ps[0].fix.as_ref().unwrap().disruptive);
+        assert!(problems(&report("@@reboot\n"), NOW).is_empty());
+    }
+
+    #[test]
+    fn failed_and_restarting_services() {
+        let r = report(
+            "@@services\nsvc|failed|nginx.service|A high performance web server\n\
+             svc|restarting|immich.service|Immich\nsvc|failed|nginx.service|dup\nsvc|brew|postgresql@16|exited with an error",
+        );
+        let ps = problems(&r, NOW);
+        assert_eq!(keys(&ps), ["svc:nginx.service", "svc:immich.service", "svc:postgresql@16"]);
+        assert_eq!(ps[0].fix.as_ref().unwrap().command, "sudo systemctl restart -- nginx.service");
+        assert_eq!(ps[1].title, "immich.service keeps restarting");
+        assert_eq!(ps[2].fix.as_ref().unwrap().command, "brew services restart postgresql@16");
+    }
+
+    #[test]
+    fn containers_that_need_you() {
+        let r = report(
+            "@@containers\nengine=sudo -n docker\n\
+             ctr|web|running|Up 3 days|nginx:1.27\n\
+             ctr|db|running|Up 2 hours (unhealthy)|postgres:16\n\
+             ctr|loop|restarting|Restarting (1) 5 seconds ago|app:latest\n\
+             ctr|job|exited|Exited (0) 2 days ago|backup:1\n\
+             ctr|stopped|exited|Exited (143) 2 days ago|x:1\n\
+             ctr|crash|exited|Exited (2) 1 hour ago|worker:2\n\
+             ctr|oom|exited|Exited (137) 1 hour ago|big:1",
+        );
+        let ps = problems(&r, NOW);
+        assert_eq!(keys(&ps), ["ctr:db", "ctr:loop", "ctr:crash", "ctr:oom"]);
+        assert_eq!(ps[0].title, "db is unhealthy");
+        assert_eq!(ps[1].fix.as_ref().unwrap().command, "sudo docker restart loop");
+        assert_eq!(ps[2].title, "crash stopped with an error");
+        assert_eq!(ps[3].title, "oom was killed");
+        let denied = problems(&report("@@containers\naccess=denied"), NOW);
+        assert_eq!(keys(&denied), ["ctr:access"]);
+    }
+
+    #[test]
+    fn certificates_close_to_expiry() {
+        let r = report(
+            "@@certs\n\
+             cert|/etc/letsencrypt/live/lumio.dev/cert.pem|Dec 20 10:00:00 2026 GMT|CN = lumio.dev\n\
+             cert|port 443|Dec 20 10:00:00 2026 GMT|CN=lumio.dev\n\
+             cert|/var/lib/caddy/.local/share/caddy/certificates/x/a.com/a.com.crt|Jan  2 00:00:00 2027 GMT|/CN=a.com\n\
+             cert|/etc/ssl/old.pem|Dec  1 00:00:00 2026 GMT|C = US, O = Old, CN = old.example\n\
+             cert|/etc/ssl/fine.pem|Jun  1 00:00:00 2027 GMT|CN = fine.example\n\
+             cert|/etc/ssl/junk.pem|not a date|CN = junk",
+        );
+        let ps = problems(&r, NOW);
+        let titles: Vec<_> = ps.iter().map(|p| p.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Certificate for lumio.dev expires in 4 days",
+                "Certificate for old.example expired",
+                "Certificate for a.com expires in 17 days"
+            ]
+        );
+        assert_eq!(ps[0].fix.as_ref().unwrap().command, "sudo certbot renew --cert-name lumio.dev");
+        assert!(ps[1].fix.is_none());
+        assert!(ps[1].detail.starts_with("15 days ago"));
+        assert_eq!(ps[2].fix.as_ref().unwrap().command, "sudo systemctl reload caddy");
+    }
+
+    #[test]
+    fn helpers() {
+        assert_eq!(parse_openssl_date("Mar  1 12:00:00 2027 GMT"), Some(1_803_902_400));
+        assert_eq!(common_name("subject=/C=US/CN=x.io/O=y"), Some("x.io".into()));
+        assert_eq!(common_name("O = y"), None);
+        assert_eq!(exit_code("Exited (137) 1 hour ago"), Some(137));
+        assert_eq!(exit_code("Up 2 days"), None);
+        assert_eq!(shell_quote("nginx.service"), "nginx.service");
+        assert_eq!(shell_quote("it's here"), r"'it'\''s here'");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(size(1_272_736), "1.3 GB");
+        assert_eq!(span(90_000), "1d");
+        assert!(parse_df("Filesystem 1024-blocks Used Available Capacity Mounted on").is_none());
+    }
+}

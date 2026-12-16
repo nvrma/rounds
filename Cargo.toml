@@ -1,0 +1,33 @@
+[package]
+name = "rounds"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "One terminal screen for everything you run: what needs you across all your machines, with the fix one key away"
+authors = ["Nakul Verma"]
+license = "MIT"
+repository = "https://github.com/nvrma/rounds"
+readme = "README.md"
+keywords = ["ssh", "tui", "monitoring", "homelab", "sysadmin"]
+categories = ["command-line-utilities"]
+exclude = [".github/"]
+
+[dependencies]
+anyhow = "1.0"
+chrono = "0.4"
+crossterm = "0.29"
+dirs = "6"
+futures = "0.3"
+glob = "0.3"
+libc = "0.2"
+ratatui = "0.30"
+serde_json = "1.0"
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
