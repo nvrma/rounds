@@ -5,7 +5,10 @@
 **One terminal screen for everything you run: what needs you, across all your machines, with the fix one key away.**
 
 [![CI](https://github.com/nvrma/rounds/actions/workflows/ci.yml/badge.svg)](https://github.com/nvrma/rounds/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/nvrma/rounds?sort=semver)](https://github.com/nvrma/rounds/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+[**Website & docs**](https://nakulv.com/rounds/) · [Releases](https://github.com/nvrma/rounds/releases) · [Release notes](https://nakulv.com/rounds/releases/)
 
 </div>
 
@@ -41,7 +44,7 @@ There's nothing to set up and nothing to install on your machines:
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/nvrma/rounds/main/install.sh | sh
+curl -fsSL https://nakulv.com/rounds/install.sh | sh
 ```
 
 The script downloads the prebuilt binary for your system (Linux or macOS, x86_64 or ARM64), checks its SHA-256 checksum and installs it to `~/.local/bin`, with no `sudo`. Set `ROUNDS_INSTALL_DIR` to put it somewhere else. You can [read the script first](install.sh).
@@ -119,6 +122,10 @@ checks every machine once, prints what needs you, and exits `0` when nothing doe
 - **`sudo` only when it needs no password, and only to read.** A few checks use `sudo -n` when the plain command isn't allowed: `docker ps`, reading certificates under `/etc/letsencrypt`, and `du` for the details view. If `sudo` would ask for a password, it's skipped.
 - **Private connection sharing.** Logins are shared through OpenSSH control sockets in a private folder (`$XDG_RUNTIME_DIR/rounds`, mode `0700`, ownership checked), and closed when you quit.
 - **Tailscale is only read.** rounds runs `tailscale status --json` and nothing else.
+
+## Updating
+
+Run the install command again; it replaces the binary with the latest release. To pin a version, set `ROUNDS_VERSION`, for example `ROUNDS_VERSION=v0.1.0`. To uninstall, delete `~/.local/bin/rounds` and, if you ignored any problems, `~/.config/rounds`.
 
 ## Configuration
 
