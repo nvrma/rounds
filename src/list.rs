@@ -37,15 +37,20 @@ pub struct List {
     lines: Vec<String>,
 }
 
-pub fn default_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("ROUNDS_MACHINES_FILE").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(p));
-    }
+/// `~/.config/rounds`, or under `$XDG_CONFIG_HOME`.
+pub fn config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".config")))?;
-    Some(base.join("rounds").join("machines"))
+    Some(base.join("rounds"))
+}
+
+pub fn default_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("ROUNDS_MACHINES_FILE").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    config_dir().map(|d| d.join("machines"))
 }
 
 /// A name for the machine list: letters, digits, `.`, `_` and `-`.

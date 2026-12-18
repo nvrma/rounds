@@ -4,6 +4,7 @@ mod hosts;
 mod ignore;
 mod list;
 mod machines;
+mod onboarding;
 mod probe;
 mod tailscale;
 mod theme;
@@ -19,6 +20,7 @@ rounds — one terminal screen for everything you run
 
 USAGE:
     rounds                          start
+    rounds --setup                  start with the welcome and setup again
     rounds --check                  check once, print what needs you, and exit
     rounds add <address> [name]     add a machine: user@host, user@host:port
     rounds remove <name>            remove a machine you added, or hide one
@@ -34,8 +36,13 @@ your own ssh.
 
 It looks at disk space, OS updates and pending reboots, failed services,
 containers that are down or restarting, and TLS certificates close to
-expiry. f shows the exact command that fixes a problem and runs it only
-after you press y.
+expiry. Everything that needs you is one queue: pick a problem and it
+opens with what it means and the exact command that fixes it. f runs that
+command only after you press y; z puts a problem off until tomorrow and i
+ignores it for good.
+
+The first time, rounds opens with a short setup: a welcome, the machines
+to check (untick any you don't want) and the first round, live.
 
 --check exits 0 when nothing needs you, 1 for warnings, 2 for anything
 that needs you now, so it fits cron and scripts.
@@ -47,6 +54,7 @@ ENVIRONMENT:
     ROUNDS_IGNORE_FILE=<file> where ignored problems are kept
     ROUNDS_MACHINES_FILE=<file> where added and hidden machines are kept
     ROUNDS_NO_MOUSE=1         leave the mouse to the terminal
+    ROUNDS_NO_SETUP=1         never open the first-run setup
 
 Press ? inside the app for keys. The mouse works too.
 ";
@@ -183,8 +191,10 @@ async fn main() -> anyhow::Result<()> {
     if matches!(args.first().map(String::as_str), Some("add" | "remove" | "unhide" | "machines")) {
         std::process::exit(manage(&args).await);
     }
+    let mut setup = false;
     if let Some(arg) = args.first() {
         match arg.as_str() {
+            "--setup" if args.len() == 1 => setup = true,
             "-h" | "--help" => {
                 print!("{HELP}");
                 return Ok(());
@@ -213,7 +223,7 @@ async fn main() -> anyhow::Result<()> {
         hook(info);
     }));
     app::mouse_on();
-    let result = app::run(&mut terminal).await;
+    let result = app::run(&mut terminal, setup || onboarding::should_show()).await;
     app::mouse_off();
     ratatui::restore();
     result

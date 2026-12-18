@@ -9,26 +9,33 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Widget, Wrap};
 
 use crossterm::event::KeyCode;
 
-use crate::app::{Act, AddForm, App, Focus, Popup, Row, now};
+use crate::app::{Act, AddForm, App, Done, Popup, Row, now};
 use crate::checks::{self, Covered, Problem, Severity, span};
 use crate::machines::{Machine, Source, State};
 use crate::theme::*;
 
 const MIN_W: u16 = 50;
 const MIN_H: u16 = 12;
-const MACHINES_W: u16 = 28;
 
-fn bold(s: Style) -> Style {
+pub(crate) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+pub(crate) fn bold(s: Style) -> Style {
     s.add_modifier(Modifier::BOLD)
 }
 
 /// Draw `line` at (x, y), cut to `w` columns.
-fn put(buf: &mut Buffer, x: u16, y: u16, line: Line, w: u16) {
+pub(crate) fn put(buf: &mut Buffer, x: u16, y: u16, line: Line, w: u16) {
     buf.set_line(x, y, &line, w);
 }
 
+/// Draw `line` centred in `area` on row `y`.
+pub(crate) fn centre(buf: &mut Buffer, area: Rect, y: u16, line: Line) {
+    let w = (line.width() as u16).min(area.width);
+    put(buf, area.x + (area.width - w) / 2, y, line, w);
+}
+
 /// A rule across `w` columns: `─────`.
-fn rule(buf: &mut Buffer, x: u16, y: u16, w: u16, style: Style) {
+pub(crate) fn rule(buf: &mut Buffer, x: u16, y: u16, w: u16, style: Style) {
     for i in 0..w {
         buf[(x + i, y)].set_symbol("─").set_style(style);
     }
@@ -51,7 +58,7 @@ fn section(buf: &mut Buffer, x: u16, y: u16, w: u16, label: Span<'static>, right
 }
 
 /// Key hints drawn as keycaps: ` f ` fix. Each one is also a button.
-fn hints(pairs: &[(&str, &str)]) -> Line<'static> {
+pub(crate) fn hints(pairs: &[(&str, &str)]) -> Line<'static> {
     let mut spans = Vec::new();
     for (i, (k, l)) in pairs.iter().enumerate() {
         if i > 0 {
@@ -83,15 +90,28 @@ fn key_of(label: &str) -> Option<KeyCode> {
         "enter" => Some(KeyCode::Enter),
         "esc" => Some(KeyCode::Esc),
         "tab" => Some(KeyCode::Tab),
+        "space" => Some(KeyCode::Char(' ')),
+        "←" => Some(KeyCode::Left),
         k if k.chars().count() == 1 => k.chars().next().map(KeyCode::Char),
         _ => None,
     }
 }
 
-/// Draw the hints that fit, each one a button for the mouse.
-fn put_hints(buf: &mut Buffer, app: &App, x: u16, y: u16, w: u16, pairs: &[(&str, &str)], popup: bool) {
+/// Draw the hints that fit, each one a button for the mouse. Returns the
+/// width used.
+pub(crate) fn put_hints(
+    buf: &mut Buffer,
+    app: &App,
+    x: u16,
+    y: u16,
+    w: u16,
+    pairs: &[(&str, &str)],
+    popup: bool,
+) -> u16 {
     let n = fitting(pairs, w);
-    put(buf, x, y, hints(&pairs[..n]), w);
+    let line = hints(&pairs[..n]);
+    let used = line.width() as u16;
+    put(buf, x, y, line, w);
     let mut at = x;
     for (i, (k, l)) in pairs[..n].iter().enumerate() {
         if i > 0 {
@@ -103,11 +123,50 @@ fn put_hints(buf: &mut Buffer, app: &App, x: u16, y: u16, w: u16, pairs: &[(&str
         }
         at += width;
     }
+    used
+}
+
+/// Hints centred on row `y` of `area`.
+pub(crate) fn centre_hints(buf: &mut Buffer, app: &App, area: Rect, y: u16, pairs: &[(&str, &str)]) {
+    let n = fitting(pairs, area.width);
+    let w = hints(&pairs[..n]).width() as u16;
+    put_hints(buf, app, area.x + (area.width - w) / 2, y, w, &pairs[..n], false);
 }
 
 fn ago(at: i64) -> String {
     let s = now() - at;
     if s < 60 { "just now".into() } else { format!("{} ago", span(s)) }
+}
+
+/// Split `text` into lines of at most `w` columns, at spaces.
+pub(crate) fn wrap(text: &str, w: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let need = line.chars().count() + usize::from(!line.is_empty()) + word.chars().count();
+        if need > w && !line.is_empty() {
+            out.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    out
+}
+
+fn cut(s: &str, w: usize) -> String {
+    if s.chars().count() <= w { s.to_string() } else { s.chars().take(w.saturating_sub(1)).collect::<String>() + "…" }
+}
+
+/// A bar of `w` cells, `done` of `total` filled: `▰▰▰▱▱`.
+pub(crate) fn bar(done: usize, total: usize, w: usize) -> (String, String) {
+    let filled = if total == 0 { w } else { (done * w).div_ceil(total).min(w) };
+    let filled = if done < total { filled.min(w - 1) } else { filled };
+    ("▰".repeat(filled), "▱".repeat(w - filled))
 }
 
 // --------------------------------------------------------------------- draw
@@ -124,22 +183,23 @@ pub fn draw(f: &mut Frame, app: &App) {
         f.render_widget(msg, Rect::new(area.x, y, area.width, 2.min(area.height)));
         return;
     }
+    if let Some(setup) = &app.setup {
+        crate::onboarding::draw(f, app, setup);
+        if let Some(Popup::Add(form)) = &app.popup {
+            draw_add(f, app, area, form);
+        }
+        return;
+    }
     let header = Rect::new(area.x, area.y, area.width, 2);
+    let strip = Rect::new(area.x + 1, area.y + 2, area.width - 2, 1);
     let footer = Rect::new(area.x, area.bottom() - 1, area.width, 1);
-    let body = Rect::new(area.x, area.y + 2, area.width, area.height - 3);
-    let mw = MACHINES_W.min(body.width / 3);
-    let left = Rect::new(body.x, body.y, mw, body.height);
-    let right = Rect::new(body.x + mw + 1, body.y, body.width - mw - 1, body.height);
+    let body = Rect::new(area.x + 1, area.y + 4, area.width - 2, area.height - 5);
 
-    app.hit(left, Act::Pane(Focus::Machines), false);
-    app.hit(right, Act::Pane(Focus::Problems), false);
     let buf = f.buffer_mut();
     draw_header(buf, app, header);
-    for y in body.top()..body.bottom() {
-        buf[(body.x + mw, y)].set_symbol("│").set_style(faint());
-    }
-    draw_machines(buf, app, left);
-    draw_problems(buf, app, right);
+    draw_strip(buf, app, strip);
+    app.hit(body, Act::Queue, false);
+    draw_queue(buf, app, body);
     draw_footer(buf, app, footer);
 
     match &app.popup {
@@ -164,8 +224,7 @@ fn counts(app: &App) -> [usize; 3] {
     c
 }
 
-/// The top bar: a dot in the colour of the worst problem, then the count of
-/// each kind, then when everything was checked.
+/// The top bar: a verdict on the left, the round on the right.
 fn draw_header(buf: &mut Buffer, app: &App, area: Rect) {
     let [info, warn, crit] = counts(app);
     let dot = if crit > 0 {
@@ -178,6 +237,7 @@ fn draw_header(buf: &mut Buffer, app: &App, area: Rect) {
     let mut spans = vec![Span::styled(" ◉ ", bold(dot)), Span::styled("rounds", bold(st(TEXT))), Span::raw("   ")];
     if crit + warn == 0 {
         spans.push(Span::styled("✓ nothing needs you", st(OK)));
+        spans.push(Span::raw("   "));
     }
     if crit > 0 {
         spans.push(Span::styled(format!("✗ {crit} now"), bold(st(ERR))));
@@ -190,22 +250,38 @@ fn draw_header(buf: &mut Buffer, app: &App, area: Rect) {
     if info > 0 {
         spans.push(Span::styled(format!("· {info} good to know"), st(SECONDARY)));
     }
-    let n = app.machines.len();
-    let checking = app.checking();
-    let when = if app.discovering && n <= 1 {
-        "finding machines…".to_string()
-    } else if checking > 0 {
-        format!("checking {checking} of {n}…")
-    } else if let Some(at) = app.checked_at() {
-        format!("checked {}", ago(at))
-    } else {
-        String::new()
-    };
-    let right = format!("{n} machine{} · {when} ", if n == 1 { "" } else { "s" });
     let left = Line::from(spans);
     let lw = left.width() as u16;
     put(buf, area.x, area.y, left, area.width);
-    let r = Line::styled(right, meta());
+
+    // The round: how much of it you've handled, then when it was checked.
+    let n = app.machines.len();
+    let checking = app.checking();
+    let (handled, total) = app.progress();
+    let mut right = Vec::new();
+    if total > 0 {
+        let (a, b) = bar(handled, total, 6);
+        right.push(Span::styled("round ", meta()));
+        right.push(Span::styled(a, st(OK)));
+        right.push(Span::styled(b, faint()));
+        right.push(Span::styled(format!(" {handled} of {total} handled"), st(SECONDARY)));
+        right.push(Span::styled("  ·  ", faint()));
+    }
+    let when = if app.discovering && n <= 1 {
+        format!("{} finding machines", SPIN[app.frame() % SPIN.len()])
+    } else if checking > 0 {
+        format!("{} checking {checking} of {n}", SPIN[app.frame() % SPIN.len()])
+    } else if let Some(at) = app.checked_at() {
+        format!("{n} machine{} · checked {}", if n == 1 { "" } else { "s" }, ago(at))
+    } else {
+        String::new()
+    };
+    right.push(Span::styled(format!("{when} "), meta()));
+    let mut r = Line::from(right.clone());
+    // Drop the round when there isn't room for both.
+    if lw + r.width() as u16 + 2 > area.width {
+        r = Line::from(right.split_off(right.len() - 1));
+    }
     let w = r.width() as u16;
     if lw + w + 2 <= area.width {
         put(buf, area.right() - w, area.y, r, w);
@@ -214,7 +290,7 @@ fn draw_header(buf: &mut Buffer, app: &App, area: Rect) {
 }
 
 /// The mark in front of a machine: how it is, at a glance.
-fn machine_mark(m: &Machine) -> Span<'static> {
+pub(crate) fn machine_mark(m: &Machine) -> Span<'static> {
     let worst = m.problems.iter().map(|p| p.severity).max();
     match &m.state {
         State::Waiting | State::Checking if m.checked_at.is_none() => Span::styled("◌", faint()),
@@ -229,128 +305,79 @@ fn machine_mark(m: &Machine) -> Span<'static> {
     }
 }
 
-/// The label over a list: bright when the list has the keys.
-fn label(text: &str, focused: bool) -> Span<'static> {
-    if focused { Span::styled(text.to_string(), bold(st(LIVE))) } else { Span::styled(text.to_string(), faint()) }
+fn open_here(app: &App, m: &Machine) -> usize {
+    m.state_problem()
+        .into_iter()
+        .chain(m.problems.iter().cloned())
+        .filter(|p| p.severity > Severity::Info && !app.ignored.contains(&m.name, &p.key))
+        .count()
 }
 
-fn draw_machines(buf: &mut Buffer, app: &App, area: Rect) {
-    let focused = app.focus == Focus::Machines;
-    let inner = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), area.height.saturating_sub(1));
-    section(buf, inner.x, inner.y, inner.width, label("machines", focused), None);
-    let list = Rect::new(inner.x, inner.y + 2, inner.width, inner.height.saturating_sub(2));
-    let w = list.width;
-    let mut lines: Vec<(Line, bool)> = Vec::new();
+/// The machines as a strip of chips: `all 4 │ ● nas 1 │ ● web 2`. The one
+/// shown is lit; clicking one shows it.
+fn draw_strip(buf: &mut Buffer, app: &App, area: Rect) {
+    let mut chips: Vec<(Vec<Span<'static>>, usize)> = Vec::new();
     let total = app.open_count();
-    let all_count = if total > 0 { total.to_string() } else { String::new() };
-    let pad = (w as usize).saturating_sub(16 + all_count.len());
-    lines.push((
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled("◎ all machines", bold(st(TEXT))),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(all_count, bold(st(WARN))),
-        ]),
-        app.machine_sel == 0,
-    ));
+    let mut all = vec![Span::styled("all", bold(st(TEXT)))];
+    if total > 0 {
+        all.push(Span::styled(format!(" {total}"), bold(st(WARN))));
+    }
+    chips.push((all, 0));
     for (i, m) in app.machines.iter().enumerate() {
-        let open = m
-            .state_problem()
-            .into_iter()
-            .chain(m.problems.iter().cloned())
-            .filter(|p| p.severity > Severity::Info && !app.ignored.contains(&m.name, &p.key))
-            .count();
-        let checking = matches!(m.state, State::Checking) && m.checked_at.is_some();
-        let count = if open > 0 { open.to_string() } else { String::new() };
-        let name_w = (w as usize).saturating_sub(6 + count.len());
-        let name: String = m.name.chars().take(name_w).collect();
-        let pad = name_w.saturating_sub(name.chars().count());
-        let sel = app.machine_sel == i + 1;
-        lines.push((
-            Line::from(vec![
-                Span::raw("  "),
-                machine_mark(m),
-                Span::raw(" "),
-                Span::styled(name, if sel { bold(st(tab_for(&m.name))) } else { st(tab_for(&m.name)) }),
-                Span::raw(" ".repeat(pad)),
-                Span::styled(if checking { "… " } else { "  " }, faint()),
-                Span::styled(count, bold(st(WARN))),
-            ]),
-            sel,
-        ));
-    }
-    let visible = list.height as usize;
-    let offset = app.machine_sel.saturating_sub(visible.saturating_sub(1));
-    for (row, (line, selected)) in lines.into_iter().skip(offset).take(visible).enumerate() {
-        let r = Rect::new(list.x, list.y + row as u16, w, 1);
-        let style = if selected && focused { Style::new().bg(ROW_SEL) } else { Style::new() };
-        Paragraph::new(line).style(style).render(r, buf);
-        if selected {
-            buf[(r.x, r.y)].set_symbol("▌").set_style(if focused { st(LIVE) } else { faint() });
-        }
-        app.hit(r, Act::Machine(row + offset), false);
-    }
-    // What the selected machine is, under the list when there's room.
-    if let Some(m) = app.only().and_then(|i| app.machines.get(i)) {
-        let mut about = vec![Line::styled(m.note.clone(), meta())];
-        if let Some(sys) = &m.system {
-            about.push(Line::styled(sys.name().to_string(), faint()));
-            if let Some(up) = sys.uptime() {
-                about.push(Line::styled(format!("up {up}"), faint()));
+        let mark = if m.state == State::Checked && open_here(app, m) == 0 {
+            Span::styled("●", st(OK))
+        } else {
+            machine_mark(m)
+        };
+        let mut c = vec![mark, Span::raw(" "), Span::styled(m.name.clone(), st(tab_for(&m.name)))];
+        if matches!(m.state, State::Checking) && m.checked_at.is_some() {
+            c.push(Span::styled(format!(" {}", SPIN[app.frame() % SPIN.len()]), faint()));
+        } else {
+            let n = open_here(app, m);
+            if n > 0 {
+                c.push(Span::styled(format!(" {n}"), bold(st(WARN))));
             }
         }
-        about.push(Line::styled("enter or m: about it", faint()));
-        let used = (app.machines.len() + 1 - offset).min(visible) as u16;
-        let h = about.len() as u16;
-        if used + h + 2 < list.height {
-            let r = Rect::new(list.x + 2, list.bottom() - h, w.saturating_sub(2), h);
-            Paragraph::new(about).render(r, buf);
+        chips.push((c, i + 1));
+    }
+    let width = |c: &[Span]| c.iter().map(|s| s.width() as u16).sum::<u16>() + 2;
+    // Start late enough that the lit chip fits.
+    let mut start = 0;
+    let fits =
+        |from: usize| chips[from..=app.machine_sel.min(chips.len() - 1)].iter().map(|(c, _)| width(c) + 1).sum::<u16>();
+    while start < app.machine_sel && fits(start) + 2 > area.width {
+        start += 1;
+    }
+    let mut x = area.x;
+    if start > 0 {
+        put(buf, x, area.y, Line::styled("‹ ", faint()), 2);
+        x += 2;
+    }
+    for (c, i) in &chips[start..] {
+        let w = width(c);
+        if x + w + 2 > area.right() {
+            put(buf, area.right() - 1, area.y, Line::styled("›", faint()), 1);
+            break;
         }
+        let lit = *i == app.machine_sel;
+        let style = if lit { Style::new().bg(ROW_SEL).add_modifier(Modifier::BOLD) } else { Style::new() };
+        let mut spans = vec![Span::raw(" ")];
+        spans.extend(c.iter().cloned());
+        spans.push(Span::raw(" "));
+        let r = Rect::new(x, area.y, w, 1);
+        Paragraph::new(Line::from(spans)).style(style).render(r, buf);
+        app.hit(r, Act::Machine(*i), false);
+        x += w;
+        if x < area.right() {
+            buf[(x, area.y)].set_symbol("│").set_style(faint());
+        }
+        x += 1;
     }
 }
 
-fn row_lines(app: &App, row: &Row, w: u16, name_w: usize, selected: bool) -> [Line<'static>; 2] {
-    let m = &app.machines[row.machine];
-    let p = &row.problem;
-    let title = if row.ignored {
-        faint()
-    } else if selected {
-        bold(st(TEXT))
-    } else {
-        st(TEXT)
-    };
-    let name: String = m.name.chars().take(name_w).collect();
-    let room = (w as usize).saturating_sub(name_w + 4);
-    let mut heading = p.title.clone();
-    if heading.chars().count() > room {
-        heading = heading.chars().take(room.saturating_sub(1)).collect::<String>() + "…";
-    }
-    let first = vec![
-        Span::raw("  "),
-        Span::styled(format!("{name:<name_w$}"), st(tab_for(&m.name))),
-        Span::raw("  "),
-        Span::styled(heading, title),
-    ];
-    let max = (w as usize).saturating_sub(name_w + 6);
-    let mut detail = p.detail.clone();
-    let fixable = p.fix.is_some() && !detail.starts_with("f ");
-    let tail = if fixable { "f fixes it" } else { "" };
-    let room = max.saturating_sub(if fixable { tail.len() + 3 } else { 0 });
-    if detail.chars().count() > room {
-        detail = detail.chars().take(room.saturating_sub(1)).collect::<String>() + "…";
-    }
-    let mut second = vec![Span::raw(" ".repeat(name_w + 4)), Span::styled(detail.clone(), faint())];
-    if fixable {
-        if !detail.is_empty() {
-            second.push(Span::styled(" · ", faint()));
-        }
-        second.push(Span::styled(tail, if row.ignored { faint() } else { st(LIVE) }));
-    }
-    [Line::from(first), Line::from(second)]
-}
-
-/// One line of the problem list: a heading or a problem (two lines).
+/// One part of the queue, top to bottom.
 enum Item {
+    Gap,
     Heading(Span<'static>, usize),
     Problem(usize),
 }
@@ -362,7 +389,7 @@ fn items(rows: &[Row]) -> Vec<Item> {
         let (sev, ignored) = (rows[i].problem.severity, rows[i].ignored);
         let n = rows[i..].iter().take_while(|r| r.problem.severity == sev && r.ignored == ignored).count();
         let head = if ignored {
-            Span::styled("ignored", faint())
+            Span::styled("set aside", faint())
         } else {
             match sev {
                 Severity::Critical => Span::styled("needs you now", bold(st(ERR))),
@@ -370,8 +397,11 @@ fn items(rows: &[Row]) -> Vec<Item> {
                 Severity::Info => Span::styled("good to know", st(SECONDARY)),
             }
         };
-        // Ignored rows of every kind go under one heading.
+        // Set-aside rows of every kind go under one heading.
         let n = if ignored { rows.len() - i } else { n };
+        if i > 0 {
+            out.push(Item::Gap);
+        }
         out.push(Item::Heading(head, n));
         out.extend((i..i + n).map(Item::Problem));
         i += n;
@@ -379,50 +409,86 @@ fn items(rows: &[Row]) -> Vec<Item> {
     out
 }
 
-fn height(item: &Item) -> u16 {
-    match item {
-        Item::Heading(..) => 1,
-        Item::Problem(_) => 2,
+/// What opens under the picked problem: what it means and how to fix it.
+fn card_lines(app: &App, row: &Row, w: usize) -> Vec<Line<'static>> {
+    let p = &row.problem;
+    let mut out = Vec::new();
+    if !p.detail.is_empty() {
+        out.push(Line::styled(cut(&p.detail, w), st(SECONDARY)));
     }
+    if !p.explain.is_empty() {
+        let lines = wrap(&p.explain, w);
+        let n = lines.len();
+        for (i, l) in lines.into_iter().take(3).enumerate() {
+            let l = if i == 2 && n > 3 { cut(&format!("{l} …"), w) } else { l };
+            out.push(Line::styled(l, st(TEXT)));
+        }
+    }
+    match &p.fix {
+        Some(fix) => {
+            let place = if fix.here { "on this computer" } else { "" };
+            out.push(Line::from(vec![
+                Span::styled(cut(&format!("$ {}", fix.command), w.saturating_sub(place.len() + 2)), bold(st(LIVE))),
+                Span::styled(if place.is_empty() { String::new() } else { format!("  {place}") }, faint()),
+            ]));
+            if fix.disruptive {
+                out.push(Line::styled("This takes the machine or a service away for a while.", st(ERR)));
+            }
+        }
+        None if p.look.is_some() => {
+            out.push(Line::styled("No one-key fix. Enter shows what rounds sees there.", faint()))
+        }
+        None => {}
+    }
+    let _ = app;
+    out
 }
 
-fn draw_problems(buf: &mut Buffer, app: &App, area: Rect) {
-    let focused = app.focus == Focus::Problems;
-    let rows = app.rows();
-    let inner = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), area.height.saturating_sub(1));
-    let what = match app.only().and_then(|i| app.machines.get(i)) {
-        Some(m) => format!("on {}", m.name),
-        None => "on every machine".to_string(),
-    };
-    let right = if app.ignored.len() > 0 {
-        let t = if app.show_ignored { "hide ignored".to_string() } else { format!("{} ignored", app.ignored.len()) };
-        Some(Span::styled(t, meta()))
+fn card_hints(row: &Row) -> Vec<(&'static str, &'static str)> {
+    let mut pairs = vec![("enter", "details")];
+    if row.problem.fix.is_some() {
+        pairs.push(("f", "fix"));
+    }
+    if row.ignored {
+        pairs.push(("i", "bring back"));
     } else {
-        None
-    };
-    if let Some(r) = &right {
-        let w = r.width() as u16;
-        app.hit(Rect::new(inner.right() - w, inner.y, w, 1), Act::Key(KeyCode::Char('.')), false);
+        pairs.push(("z", "later"));
+        pairs.push(("i", "ignore"));
     }
-    section(buf, inner.x, inner.y, inner.width, label(&what, focused), right);
-    let list = Rect::new(inner.x, inner.y + 2, inner.width, inner.height.saturating_sub(2));
+    pairs.push(("s", "shell"));
+    pairs
+}
+
+fn draw_queue(buf: &mut Buffer, app: &App, area: Rect) {
+    let rows = app.rows();
     if rows.is_empty() {
-        return draw_empty(buf, app, list);
+        let used = draw_empty(buf, app, area);
+        let rest = Rect::new(area.x, area.y + used, area.width, area.height.saturating_sub(used));
+        draw_done(buf, app, rest);
+        return;
     }
-    let items = items(&rows);
     let sel = app.sel.min(rows.len() - 1);
+    let name_w = rows.iter().map(|r| app.machines[r.machine].name.chars().count()).max().unwrap_or(0).min(16);
+    let text_x = 4 + name_w as u16 + 2;
+    let card_w = area.width.saturating_sub(text_x + 1) as usize;
+    let card = card_lines(app, &rows[sel], card_w);
+    let items = items(&rows);
     let sel_at = items.iter().position(|it| matches!(it, Item::Problem(n) if *n == sel)).unwrap_or(0);
-    // When the list doesn't fit, its last line says where you are in it.
+    // A blank line after the open card, unless a gap comes next anyway.
+    let space = u16::from(matches!(items.get(sel_at + 1), Some(Item::Problem(_))));
+    let height = |it: &Item| match it {
+        Item::Problem(n) if *n == sel => 2 + card.len() as u16 + space,
+        _ => 1,
+    };
     let total: u16 = items.iter().map(height).sum();
-    let overflow = total > list.height;
-    let list = if overflow { Rect { height: list.height.saturating_sub(1), ..list } } else { list };
-    // Start where the selected problem, and its heading, still fit.
+    let overflow = total > area.height;
+    let list = if overflow { Rect { height: area.height.saturating_sub(1), ..area } } else { area };
+    // Start where the picked problem, and its heading, still fit.
     let mut start = 0;
     let bottom = |from: usize| items[from..=sel_at].iter().map(height).sum::<u16>();
     while start < sel_at && bottom(start) > list.height {
         start += 1;
     }
-    let name_w = rows.iter().map(|r| app.machines[r.machine].name.chars().count()).max().unwrap_or(0).min(16);
     let mut y = list.y;
     for item in &items[start..] {
         let h = height(item);
@@ -430,22 +496,73 @@ fn draw_problems(buf: &mut Buffer, app: &App, area: Rect) {
             break;
         }
         match item {
+            Item::Gap => {}
             Item::Heading(head, n) => {
-                let r = Span::styled(format!("{n}"), faint());
-                section(buf, list.x, y, list.width, head.clone(), Some(r));
+                section(buf, list.x, y, list.width, head.clone(), Some(Span::styled(format!("{n}"), faint())));
             }
             Item::Problem(n) => {
                 let row = &rows[*n];
-                let r = Rect::new(list.x, y, list.width, 2);
-                let selected = *n == sel;
-                let style = if selected && focused { Style::new().bg(ROW_SEL) } else { Style::new() };
-                Paragraph::new(row_lines(app, row, list.width, name_w, selected).to_vec()).style(style).render(r, buf);
-                let bar = if row.ignored { faint() } else { severity(row.problem.severity) };
-                let bar = if selected && focused { st(LIVE) } else { bar };
-                for dy in 0..2 {
-                    buf[(r.x, r.y + dy)].set_symbol(if selected { "▌" } else { "▏" }).set_style(bar);
+                let picked = *n == sel;
+                let m = &app.machines[row.machine];
+                let p = &row.problem;
+                let r = Rect::new(list.x, y, list.width, h);
+                if picked {
+                    for dy in 0..h - space {
+                        for x in r.x..r.right() {
+                            buf[(x, y + dy)].set_bg(ROW_SEL);
+                        }
+                    }
                 }
-                app.hit(r, Act::Row(*n), false);
+                let mark_style = if row.ignored { faint() } else { severity(p.severity) };
+                let title_style = if row.ignored {
+                    faint()
+                } else if picked {
+                    bold(st(TEXT))
+                } else {
+                    st(TEXT)
+                };
+                let tail = if row.ignored {
+                    match app.ignored.until(&m.name, &p.key) {
+                        Some(t) => format!("back in {}", span(t - now())),
+                        None => "ignored".to_string(),
+                    }
+                } else if p.fix.is_some() && !picked {
+                    "f fix".to_string()
+                } else {
+                    String::new()
+                };
+                let room = (list.width as usize).saturating_sub(text_x as usize + tail.len() + 2);
+                put(
+                    buf,
+                    list.x,
+                    y,
+                    Line::from(vec![
+                        Span::styled(if picked { "▌ " } else { "  " }, st(LIVE)),
+                        Span::styled(glyph(p.severity), mark_style),
+                        Span::raw(" "),
+                        Span::styled(format!("{:<name_w$}", cut(&m.name, name_w)), st(tab_for(&m.name))),
+                        Span::raw("  "),
+                        Span::styled(cut(&p.title, room), title_style),
+                    ]),
+                    list.width,
+                );
+                if !tail.is_empty() {
+                    let tw = tail.chars().count() as u16;
+                    let style = if row.ignored { meta() } else { st(LIVE) };
+                    put(buf, list.right() - tw - 1, y, Line::styled(tail, style), tw);
+                }
+                if picked {
+                    let cx = list.x + text_x;
+                    for (i, l) in card.iter().enumerate() {
+                        let cy = y + 1 + i as u16;
+                        buf[(list.x, cy)].set_symbol("▌").set_style(st(LIVE));
+                        put(buf, cx, cy, l.clone(), card_w as u16);
+                    }
+                    let hy = y + 1 + card.len() as u16;
+                    buf[(list.x, hy)].set_symbol("▌").set_style(st(LIVE));
+                    put_hints(buf, app, cx, hy, card_w as u16, &card_hints(row), false);
+                }
+                app.hit(Rect { height: h.saturating_sub(if picked { space } else { 0 }), ..r }, Act::Row(*n), false);
             }
         }
         y += h;
@@ -454,27 +571,71 @@ fn draw_problems(buf: &mut Buffer, app: &App, area: Rect) {
         let more = Line::styled(format!("{} of {} ↕", sel + 1, rows.len()), meta());
         let w = more.width() as u16;
         put(buf, list.right().saturating_sub(w), list.bottom(), more, w);
+    } else if y + 2 < area.bottom() {
+        draw_done(buf, app, Rect::new(area.x, y + 1, area.width, area.bottom() - y - 1));
     }
 }
 
-fn draw_empty(buf: &mut Buffer, app: &App, inner: Rect) {
+/// What went away this round, newest first.
+fn draw_done(buf: &mut Buffer, app: &App, area: Rect) {
+    if app.done.is_empty() || area.height < 2 {
+        return;
+    }
+    section(
+        buf,
+        area.x,
+        area.y,
+        area.width,
+        Span::styled("done this round", bold(st(OK))),
+        Some(Span::styled(format!("{}", app.done.len()), faint())),
+    );
+    let name_w = app.done.iter().map(|d| d.machine.chars().count()).max().unwrap_or(0).min(16);
+    let room = area.height as usize - 1;
+    for (i, d) in app.done.iter().take(room).enumerate() {
+        let Done { machine, title, at, fixed } = d;
+        let how = if *fixed { format!("fixed · {}", ago(*at)) } else { format!("gone · {}", ago(*at)) };
+        let tw = (area.width as usize).saturating_sub(name_w + 8 + how.len());
+        let line = Line::from(vec![
+            Span::styled("  ✓ ", st(OK)),
+            Span::styled(format!("{:<name_w$}", cut(machine, name_w)), st(tab_for(machine))),
+            Span::raw("  "),
+            Span::styled(cut(title, tw), faint().add_modifier(Modifier::CROSSED_OUT)),
+        ]);
+        let y = area.y + 1 + i as u16;
+        put(buf, area.x, y, line, area.width);
+        let hw = how.chars().count() as u16;
+        put(buf, area.right() - hw - 1, y, Line::styled(how, meta()), hw);
+    }
+}
+
+/// When the queue is empty. Returns the rows it used.
+fn draw_empty(buf: &mut Buffer, app: &App, area: Rect) -> u16 {
     let checking = app.checking();
     let lines = if app.machines.is_empty() || (checking > 0 && app.checked_at().is_none()) {
         vec![
-            Line::styled("◌  checking your machines…", bold(st(TEXT))),
+            Line::styled(format!("{}  checking your machines", SPIN[app.frame() % SPIN.len()]), bold(st(TEXT))),
             Line::default(),
             Line::styled("disk · updates · reboot · services · containers · certificates", faint()),
         ]
     } else {
         let what = match app.only().and_then(|i| app.machines.get(i)) {
-            Some(m) => format!("{} looks fine", m.name),
-            None => "nothing needs you".into(),
+            Some(m) => format!("Nothing needs you on {}", m.name),
+            None => "Nothing needs you".into(),
+        };
+        let n = app.machines.len();
+        let next = match app.next_round() {
+            Some(d) if d.as_secs() >= 60 => format!(" · next round in {}", span(d.as_secs() as i64)),
+            Some(_) => " · next round in a moment".to_string(),
+            None => String::new(),
         };
         let mut l = vec![
             Line::styled(format!("✓  {what}"), bold(st(OK))),
             Line::default(),
-            Line::styled("Disk, updates, reboots, services, containers and certificates are all fine.", faint()),
+            Line::styled(format!("{n} machine{} checked{next}", if n == 1 { "" } else { "s" }), st(SECONDARY)),
         ];
+        if app.ignored.len() > 0 && !app.show_ignored {
+            l.push(Line::styled(format!("{} set aside · press . to see them", app.ignored.len()), faint()));
+        }
         if app.machines.len() <= 1 && !app.discovering {
             l.push(Line::default());
             l.push(Line::styled("Only this computer is listed. Press a to add a machine.", st(SECONDARY)));
@@ -483,11 +644,13 @@ fn draw_empty(buf: &mut Buffer, app: &App, inner: Rect) {
         l
     };
     let h = lines.len() as u16;
-    let y = inner.y + inner.height.saturating_sub(h) / 2;
+    let space = if app.done.is_empty() { area.height } else { area.height.min(h + 6) };
+    let y = area.y + space.saturating_sub(h) / 2;
     Paragraph::new(lines)
         .alignment(Alignment::Center)
         .wrap(Wrap { trim: true })
-        .render(Rect::new(inner.x + 1, y, inner.width.saturating_sub(2), h.min(inner.height)), buf);
+        .render(Rect::new(area.x, y, area.width, h.min(area.height)), buf);
+    (y - area.y + h + 1).min(area.height)
 }
 
 fn draw_footer(buf: &mut Buffer, app: &App, area: Rect) {
@@ -501,29 +664,13 @@ fn draw_footer(buf: &mut Buffer, app: &App, area: Rect) {
         );
         return;
     }
-    let pairs: &[(&str, &str)] = match app.focus {
-        Focus::Problems if !app.rows().is_empty() => &[
-            ("enter", "details"),
-            ("f", "fix"),
-            ("s", "shell"),
-            ("i", "ignore"),
-            ("a", "add machine"),
-            ("r", "check again"),
-            ("?", "help"),
-            ("q", "quit"),
-        ],
-        Focus::Machines if app.machine_sel > 0 => &[
-            ("enter", "about it"),
-            ("s", "shell"),
-            ("x", "remove"),
-            ("a", "add machine"),
-            ("r", "check again"),
-            ("?", "help"),
-            ("q", "quit"),
-        ],
-        _ => &[("a", "add machine"), ("r", "check again"), ("tab", "switch"), ("?", "help"), ("q", "quit")],
-    };
-    put_hints(buf, app, area.x + 1, area.y, area.width - 1, pairs, false);
+    let aside = if app.show_ignored { "hide set aside" } else { "set aside" };
+    let mut pairs = vec![("tab", "next machine"), ("a", "add"), ("r", "check again"), ("?", "help")];
+    if app.ignored.len() > 0 || app.show_ignored {
+        pairs.push((".", aside));
+    }
+    pairs.push(("q", "quit"));
+    put_hints(buf, app, area.x + 1, area.y, area.width - 1, &pairs, false);
 }
 
 // ------------------------------------------------------------------- popups
@@ -793,18 +940,19 @@ fn draw_remove(f: &mut Frame, app: &App, area: Rect, name: &str, added: bool) {
 }
 
 const KEYS: &[(&str, &str)] = &[
-    ("j k  ↑ ↓", "move"),
-    ("tab  h l", "machines ⇄ problems"),
-    ("enter", "details: what it means and what rounds sees"),
+    ("j k  ↑ ↓", "pick a problem: it opens with what it means and its fix"),
+    ("tab  h l", "next or previous machine (1-9 pick one, 0 or esc: all)"),
+    ("enter", "details: what rounds sees there"),
     ("f", "fix it: shows the exact command, runs only after y"),
+    ("z", "later: hide it until tomorrow"),
+    ("i", "ignore it for good (press again to bring it back)"),
+    (".", "show or hide what you set aside"),
     ("s", "open a shell on that machine"),
-    ("i", "ignore this problem (press again to bring it back)"),
-    (".", "show or hide ignored problems"),
     ("m", "about the machine: what rounds can check there"),
     ("a", "add a machine"),
-    ("x", "remove or hide the picked machine"),
-    ("esc", "back to all machines"),
+    ("x", "remove or hide the machine shown"),
     ("r", "check every machine again (it also does every 5 minutes)"),
+    ("w", "the welcome and setup again"),
     ("q", "quit"),
 ];
 
@@ -819,7 +967,7 @@ fn draw_help(f: &mut Frame, app: &App, area: Rect) {
     lines.push(Line::styled("Every key hint at the bottom is a button too.", st(SECONDARY)));
     lines.push(Line::styled("rounds only reads, until you press f and then y.", faint()));
     lines.push(Line::default());
-    lines.push(Line::styled("Press any key to close.", meta()));
+    lines.push(Line::styled("Press w for the welcome again, any other key to close.", meta()));
     Paragraph::new(lines).render(inner, f.buffer_mut());
 }
 

@@ -13,34 +13,34 @@
 </div>
 
 ```
- ◉ rounds   ✗ 4 now   ! 2 soon   · 1 good to know                     4 machines · checked just now
+ ◉ rounds   ✗ 4 now   ! 2 soon        round ▱▱▱▱▱▱ 0 of 6 handled  ·  4 machines · checked just now
 ────────────────────────────────────────────────────────────────────────────────────────────────────
-                            │
- machines ────────────────  │ on every machine ───────────────────────────────────────────────────
-                            │
- ▌ ◎ all machines         6 │ needs you now ────────────────────────────────────────────────────  4
-   ● nas                  3 │ ▌ nas  / is 97% full
-   ● web                  2 │ ▌      1.3 GB free of 42.1 GB · f fixes it
-   ● pi                   1 │ ▏ nas  jellyfin keeps restarting
-   ● vps                    │ ▏      jellyfin/jellyfin · Restarting (1) 4 seconds a… · f fixes it
-                            │ ▏ web  backup.service failed
-                            │ ▏      Nightly backup to the NAS · f fixes it
-                            │ ▏ web  Certificate for example.com expires in 3 days
-                            │ ▏      19 Dec 2026 · /etc/letsencrypt/live/example.co… · f fixes it
-                            │ needs you soon ───────────────────────────────────────────────────  2
-                            │ ▏ nas  12 security updates (31 in all)
-                            │ ▏      openssl, libssl3, libc6, curl, libcurl4, sudo,… · f fixes it
-                            │ ▏ pi   Needs a reboot
-                            │ ▏      linux-image-6.6.62+rpt-rpi-v8 · up 40d · f fixes it
-                            │ good to know ─────────────────────────────────────────────────────  1
-                            │ ▏ pi   3 updates
-                            │ ▏      raspi-firmware, rpi-eeprom, libcamera0.3 · f fixes it
-  enter  details   f  fix   s  shell   i  ignore   a  add machine   r  check again   ?  help
+  all 6 │ ● nas 2 │ ● web 3 │ ● pi 1 │ ● vps │
+
+ needs you now ─────────────────────────────────────────────────────────────────────────────────  4
+   ✗ nas  /srv is 97% full
+ ▌ ✗ web  caddy.service failed
+ ▌        Caddy web server
+ ▌        This service stopped with an error and isn't running. The details show its last log
+ ▌        lines, which usually say why.
+ ▌        $ sudo systemctl restart -- caddy.service
+ ▌         enter  details   f  fix   z  later   i  ignore   s  shell
+
+   ✗ web  Certificate for example.net expires in 6 days                                      f fix
+   ✗ pi   homeassistant keeps restarting                                                     f fix
+
+ needs you soon ────────────────────────────────────────────────────────────────────────────────  2
+   ! nas  2 security updates (4 in all)                                                      f fix
+   ! web  Needs a reboot                                                                     f fix
+
+  tab  next machine   a  add   r  check again   ?  help   q  quit
 ```
 
 You run a few machines: a homelab box, a NAS, a Raspberry Pi, a VPS or two. Each one has a disk that fills up, updates that pile up, a reboot it's waiting for, a service that quietly died, a container stuck restarting and a certificate counting down. Finding out means logging in to each one and running five commands.
 
-rounds does that round for you. Start it and you get **one list, most urgent first**, of everything that needs you on every machine. Press `Enter` to see what a problem means and what's behind it, `f` to see the exact command that fixes it (it runs only after you press `y`), and `s` for a shell on that machine. Everything works with the mouse too: click a row to pick it, click again to open it, scroll to move, and click any key hint at the bottom.
+rounds does that round for you. Start it and you get **one queue, most urgent first**, of everything that needs you on every machine, and you clear it like a checklist. Pick a problem and it opens right there: what it means, and the exact command that fixes it. Press `f` and then `y` to run that command, `z` to put it off until tomorrow, or `i` to ignore it for good. The header counts your round as you go (*2 of 6 handled*), and whatever went away shows under *done this round*. Everything works with the mouse too: click a machine to see only its problems, click a problem to open it, and click any key hint.
+
+The first time you run it, rounds opens with a short setup: what it checks and what it found on this computer, the machines to check (untick any you don't want), and your first round, live.
 
 There's nothing to set up and nothing to install on your machines:
 
@@ -96,26 +96,26 @@ rounds works on Linux (Debian, Ubuntu, Fedora, RHEL, Arch, Alpine and their rela
 
 | Key | What it does |
 |---|---|
-| `j` `k` or `↑` `↓` | move |
-| `Tab`, `h` `l` | switch between machines and problems; pick a machine to see only its problems |
-| `Enter` | details: what the problem means, the fix, and what rounds sees (logs, `systemctl status`, the biggest folders…) |
-| `f` | show the exact command that fixes it; it runs in your terminal only after you press `y` |
+| `j` `k` or `↑` `↓` | pick a problem; it opens with what it means and the command that fixes it |
+| `Tab` `Shift-Tab`, `h` `l` | next or previous machine; `1`–`9` picks one, `0` or `Esc` shows all again |
+| `Enter` | details: what rounds sees there (logs, `systemctl status`, the biggest folders…) |
+| `f` | fix it: shows the exact command and runs it in your terminal only after you press `y` |
+| `z` | later: hide the problem until tomorrow |
+| `i` | ignore the problem for good (press again to bring it back); `.` shows what you set aside |
 | `s` | open a shell on that machine |
-| `i` | ignore a problem (press again to bring it back); `.` shows ignored ones |
 | `m` | about the machine: where it came from, its system, and what rounds can and can't check there |
 | `a` | add a machine |
-| `x` | remove a machine you added, or hide one rounds found |
-| `Esc` | close a card, or go back to all machines |
+| `x` | remove the machine shown if you added it, or hide one rounds found |
 | `r` | check every machine again |
-| `?`, `q` | all keys, quit |
+| `?`, `q` | all keys, quit; `w` in the keys card opens the setup again |
 
-**Mouse:** click a machine or a problem to pick it, click it again (or double-click) to open it, scroll a list or a card, and click any key hint to press it. A click outside a card closes it. Set `ROUNDS_NO_MOUSE=1` to leave the mouse to your terminal, for example to select text.
+**Mouse:** click a machine in the strip at the top to see only its problems (click it again for its card), click a problem to open it, click it again (or double-click) for its details, scroll a list or a card, and click any key hint to press it. A click outside a card closes it. Set `ROUNDS_NO_MOUSE=1` to leave the mouse to your terminal, for example to select text.
 
 Fixes and shells run right in your terminal, so `sudo` can ask for your password and you see everything the command prints. When it's done, rounds checks that machine again.
 
 ## Getting started
 
-1. Run `rounds`. It checks this computer at once and finds your other machines.
+1. Run `rounds`. The first time, a short setup shows what rounds found on this computer (ssh, your key, your ssh config, Tailscale), lists the machines it will check so you can untick any, and runs your first round while you watch. `Esc` skips it; `rounds --setup` brings it back.
 2. **Add a machine** that isn't in `~/.ssh/config` or Tailscale: press `a` and type its address (`pi@10.0.0.7`, `admin@nas.lan:2222`), or run `rounds add pi@10.0.0.7`.
 3. **Set up access** where rounds can't log in yet:
    - **Needs a login:** press `f`. rounds creates an SSH key if you have none and copies it to the machine with `ssh-copy-id`; you type the machine's password once. Or press `s` to log in once; rounds reuses that login for 15 minutes.
@@ -165,9 +165,10 @@ rounds reads `~/.ssh/config`, including every file pulled in with `Include`, and
 | `ROUNDS_CONFIG=/path/to/config` | use another ssh config file (like `ssh -F`) |
 | `ROUNDS_NO_TAILSCALE=1` | don't list machines from Tailscale |
 | `ROUNDS_NO_LOCAL=1` | don't check this computer |
-| `ROUNDS_IGNORE_FILE=/path` | where ignored problems are kept (default `~/.config/rounds/ignored`) |
+| `ROUNDS_IGNORE_FILE=/path` | where ignored and put-off problems are kept (default `~/.config/rounds/ignored`) |
 | `ROUNDS_MACHINES_FILE=/path` | where added and hidden machines are kept (default `~/.config/rounds/machines`) |
 | `ROUNDS_NO_MOUSE=1` | don't take the mouse, so your terminal can select text |
+| `ROUNDS_NO_SETUP=1` | never open the first-run setup |
 
 ## FAQ
 

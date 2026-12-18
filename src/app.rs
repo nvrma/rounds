@@ -1,6 +1,7 @@
 //! State and the event loop.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,27 +15,34 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::checks::{self, Problem, Report, Severity};
-use crate::ignore::Ignored;
+use crate::ignore::{self, Ignored};
 use crate::list::{Address, List};
 use crate::machines::{self, Machine, Source, State};
+use crate::onboarding::{Setup, Step};
 use crate::probe::{self, Failure, Target};
 
 /// A full round of checks this often, while rounds is open.
-const ROUND_EVERY: Duration = Duration::from_secs(5 * 60);
+pub const ROUND_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How many machines are checked at once.
 const PARALLEL: usize = 8;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Focus {
-    Machines,
-    Problems,
-}
 
 #[derive(Debug, Clone)]
 pub struct Row {
     pub machine: usize,
     pub problem: Problem,
+    /// Set aside: ignored, or put off until later.
     pub ignored: bool,
+}
+
+/// Something that needed you and doesn't any more, since rounds started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Done {
+    pub machine: String,
+    pub title: String,
+    /// Unix time it was seen gone.
+    pub at: i64,
+    /// A fix from rounds ran for it.
+    pub fixed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -79,16 +87,18 @@ pub struct AddForm {
 /// areas as it draws, so a click always matches what's on screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Act {
-    /// A row of the machine list: 0 is "all machines".
+    /// A machine in the strip: 0 is "all".
     Machine(usize),
-    /// A problem, by its place in the list.
+    /// A problem, by its place in the queue.
     Row(usize),
     /// The same as pressing this key.
     Key(KeyCode),
     /// A field of the add form.
     Field(u8),
-    /// The rest of a pane, for the scroll wheel.
-    Pane(Focus),
+    /// The queue, for the scroll wheel.
+    Queue,
+    /// A machine in the setup list, by its place.
+    Pick(usize),
     /// Inside a popup, where a click does nothing.
     Card,
 }
@@ -122,17 +132,25 @@ pub struct Run {
 
 pub struct App {
     pub machines: Vec<Machine>,
-    pub focus: Focus,
-    /// 0 is "all machines", then one per machine.
+    /// Which machine the queue shows: 0 is all of them, then one per machine.
     pub machine_sel: usize,
     pub sel: usize,
     pub ignored: Ignored,
     pub show_ignored: bool,
     pub popup: Option<Popup>,
+    /// The first-run setup, while it's on screen.
+    pub setup: Option<Setup>,
     /// A short message in the footer, and when it was set.
     pub note: Option<(String, Instant)>,
     pub discovering: bool,
     pub last_round: Option<Instant>,
+    /// What went away since rounds started, newest first.
+    pub done: Vec<Done>,
+    /// Problems you set aside since rounds started, to count the round.
+    aside: HashSet<(String, String)>,
+    /// Problems a fix ran for, until the next check of their machine.
+    fixing: HashSet<(String, String)>,
+    pub started: Instant,
     pub sock: PathBuf,
     pub quit: bool,
     pub pending: Option<Run>,
@@ -166,6 +184,27 @@ pub fn apply(m: &mut Machine, result: Result<String, Failure>, at: i64) {
     m.checked_at = Some(at);
 }
 
+/// Everything about a machine that needs you, with its key and title.
+fn open_on(m: &Machine, ignored: &Ignored) -> Vec<(String, String)> {
+    m.state_problem()
+        .into_iter()
+        .chain(m.problems.iter().cloned())
+        .filter(|p| p.severity > Severity::Info && !ignored.contains(&m.name, &p.key))
+        .map(|p| (p.key, p.title))
+        .collect()
+}
+
+/// What went away between two looks at a machine. Only a finished check
+/// counts: a machine that couldn't be checked hides its problems, it doesn't
+/// solve them.
+pub fn gone(before: &[(String, String)], after: &Machine, ignored: &Ignored) -> Vec<(String, String)> {
+    if after.state != State::Checked {
+        return Vec::new();
+    }
+    let now: HashSet<String> = open_on(after, ignored).into_iter().map(|(k, _)| k).collect();
+    before.iter().filter(|(k, _)| !now.contains(k)).cloned().collect()
+}
+
 /// Every problem of these machines, most urgent first, then in machine order.
 pub fn rows_of(machines: &[Machine], only: Option<usize>, ignored: &Ignored, show_ignored: bool) -> Vec<Row> {
     let mut rows = Vec::new();
@@ -181,7 +220,7 @@ pub fn rows_of(machines: &[Machine], only: Option<usize>, ignored: &Ignored, sho
             rows.push(Row { machine: i, problem: p, ignored: ig });
         }
     }
-    // Ignored ones sink to the bottom.
+    // Set-aside ones sink to the bottom.
     rows.sort_by(|a, b| a.ignored.cmp(&b.ignored).then(b.problem.severity.cmp(&a.problem.severity)));
     rows
 }
@@ -190,15 +229,19 @@ impl App {
     pub fn new(tx: UnboundedSender<Msg>, sock: PathBuf) -> Self {
         Self {
             machines: Vec::new(),
-            focus: Focus::Problems,
             machine_sel: 0,
             sel: 0,
             ignored: Ignored::load(),
             show_ignored: false,
             popup: None,
+            setup: None,
             note: None,
             discovering: false,
             last_round: None,
+            done: Vec::new(),
+            aside: HashSet::new(),
+            fixing: HashSet::new(),
+            started: Instant::now(),
             sock,
             quit: false,
             pending: None,
@@ -221,12 +264,15 @@ impl App {
         self.rows().into_iter().nth(self.sel)
     }
 
-    /// Problems that need you (not ignored), on all machines.
+    /// Problems that need you (not set aside), on all machines.
     pub fn open_count(&self) -> usize {
-        rows_of(&self.machines, None, &self.ignored, false)
-            .iter()
-            .filter(|r| r.problem.severity > Severity::Info)
-            .count()
+        self.machines.iter().map(|m| open_on(m, &self.ignored).len()).sum()
+    }
+
+    /// This round so far: how many you dealt with, out of how many.
+    pub fn progress(&self) -> (usize, usize) {
+        let handled = self.done.len() + self.aside.len();
+        (handled, handled + self.open_count())
     }
 
     pub fn checking(&self) -> usize {
@@ -238,6 +284,16 @@ impl App {
         self.machines.iter().filter_map(|m| m.checked_at).min()
     }
 
+    /// How long until the next round starts by itself.
+    pub fn next_round(&self) -> Option<Duration> {
+        self.last_round.map(|t| ROUND_EVERY.saturating_sub(t.elapsed()))
+    }
+
+    /// A frame counter for spinners.
+    pub fn frame(&self) -> usize {
+        (self.started.elapsed().as_millis() / 120) as usize
+    }
+
     /// Mark an area of the screen as clickable. Called while drawing.
     pub fn hit(&self, area: Rect, act: Act, popup: bool) {
         if area.width > 0 && area.height > 0 {
@@ -245,12 +301,17 @@ impl App {
         }
     }
 
-    fn say(&mut self, s: impl Into<String>) {
+    pub fn say(&mut self, s: impl Into<String>) {
         self.note = Some((s.into(), Instant::now()));
     }
 
-    fn find(&self, name: &str) -> Option<usize> {
+    pub fn find(&self, name: &str) -> Option<usize> {
         self.machines.iter().position(|m| m.name == name)
+    }
+
+    /// The machine the keys act on: the picked problem's, or the one shown.
+    fn current_machine(&self) -> Option<usize> {
+        self.selected().map(|r| r.machine).or(self.only())
     }
 
     /// Keep the same problem selected after the list changes.
@@ -274,6 +335,11 @@ impl App {
 
     // ------------------------------------------------------------ rounds
 
+    /// While setup is still asking which machines to check, nothing is checked.
+    fn holding(&self) -> bool {
+        self.setup.as_ref().is_some_and(|s| s.step != Step::FirstRound)
+    }
+
     /// Find the machines again, then check them all.
     pub fn start_round(&mut self) {
         if self.discovering {
@@ -287,7 +353,7 @@ impl App {
         });
     }
 
-    fn got_machines(&mut self, found: Vec<Machine>) {
+    pub fn got_machines(&mut self, found: Vec<Machine>) {
         self.discovering = false;
         self.keep_selection(|app| {
             let old = std::mem::take(&mut app.machines);
@@ -308,12 +374,19 @@ impl App {
                 .collect();
             app.machine_sel = app.machine_sel.min(app.machines.len());
         });
+        if let Some(s) = &mut self.setup {
+            s.found = true;
+            s.sel = s.sel.min(self.machines.len().saturating_sub(1));
+        }
         for i in 0..self.machines.len() {
             self.probe(i);
         }
     }
 
     pub fn probe(&mut self, i: usize) {
+        if self.holding() {
+            return;
+        }
         let Some(m) = self.machines.get_mut(i) else { return };
         if !m.probeable() {
             m.problems.clear();
@@ -340,6 +413,31 @@ impl App {
         });
     }
 
+    /// A machine's check came back: update it, and note what went away.
+    pub fn probed(&mut self, name: &str, result: Result<String, Failure>) {
+        let Some(i) = self.find(name) else { return };
+        let before = open_on(&self.machines[i], &self.ignored);
+        let was_checked = self.machines[i].checked_at.is_some();
+        self.keep_selection(|app| apply(&mut app.machines[i], result, now()));
+        let m = &self.machines[i];
+        if was_checked {
+            for (key, title) in gone(&before, m, &self.ignored) {
+                let fixed = self.fixing.remove(&(name.to_string(), key));
+                self.done.insert(0, Done { machine: name.to_string(), title, at: now(), fixed });
+            }
+        }
+        // A fix that ran but didn't clear its problem.
+        let still: Vec<String> = open_on(m, &self.ignored)
+            .into_iter()
+            .filter(|(k, _)| self.fixing.contains(&(name.to_string(), k.clone())))
+            .map(|(_, t)| t)
+            .collect();
+        if let Some(t) = still.first() {
+            self.say(format!("The fix ran, but \"{t}\" is still there on {name}. Enter shows what rounds sees."));
+        }
+        self.fixing.retain(|(m, _)| m != name);
+    }
+
     pub fn handle(&mut self, msg: Msg) {
         match msg {
             Msg::Input(Event::Key(k)) if k.kind != KeyEventKind::Release => self.key(k),
@@ -354,13 +452,7 @@ impl App {
             }
             Msg::Input(_) => {}
             Msg::Machines(found) => self.got_machines(found),
-            Msg::Probed { name, result } => {
-                self.keep_selection(|app| {
-                    if let Some(i) = app.find(&name) {
-                        apply(&mut app.machines[i], result, now());
-                    }
-                });
-            }
+            Msg::Probed { name, result } => self.probed(&name, result),
             Msg::Looked { name, key, result } => {
                 if let Some(Popup::Details { machine, problem, output, .. }) = &mut self.popup
                     && *machine == name
@@ -378,6 +470,88 @@ impl App {
         }
         if self.note.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(6)) {
             self.note = None;
+        }
+    }
+
+    // ------------------------------------------------------------- setup
+
+    pub fn open_setup(&mut self) {
+        self.popup = None;
+        let mut s = Setup::new();
+        s.found = !self.discovering && self.last_round.is_some();
+        self.setup = Some(s);
+    }
+
+    /// Leave setup and start using rounds. Anything not checked yet is
+    /// checked now.
+    pub fn finish_setup(&mut self) {
+        self.setup = None;
+        crate::onboarding::mark_done();
+        for i in 0..self.machines.len() {
+            if matches!(self.machines[i].state, State::Waiting) {
+                self.probe(i);
+            }
+        }
+        self.machine_sel = 0;
+        self.sel = 0;
+    }
+
+    /// From "your machines" to the first round: hide what you unticked, then
+    /// check the rest.
+    fn start_first_round(&mut self) {
+        let Some(s) = &mut self.setup else { return };
+        let skip: Vec<String> = s.skip.iter().cloned().collect();
+        s.step = Step::FirstRound;
+        s.sel = 0;
+        let mut list = List::load();
+        for name in &skip {
+            if let Err(e) = list.remove(name) {
+                self.say(e);
+            }
+            if let Some(i) = self.find(name) {
+                self.machines.remove(i);
+            }
+        }
+        if !skip.is_empty() {
+            let n = skip.len();
+            self.say(format!(
+                "Left out {n} machine{}. rounds unhide <name> brings one back.",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        for i in 0..self.machines.len() {
+            if !matches!(self.machines[i].state, State::Checking) {
+                self.probe(i);
+            }
+        }
+    }
+
+    fn setup_key(&mut self, k: KeyEvent) {
+        let Some(s) = &mut self.setup else { return };
+        match (s.step, k.code) {
+            (_, KeyCode::Esc) => {
+                self.finish_setup();
+                self.say("Setup skipped. Press ? and then w to see it again.");
+            }
+            (_, KeyCode::Char('q')) => self.quit = true,
+            (Step::Welcome, KeyCode::Enter | KeyCode::Right | KeyCode::Char('l' | ' ')) => s.step = Step::Machines,
+            (Step::Machines, KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h')) => s.step = Step::Welcome,
+            (Step::Machines, KeyCode::Enter | KeyCode::Right | KeyCode::Char('l')) => self.start_first_round(),
+            (Step::Machines, KeyCode::Char(' ' | 'x')) => {
+                if let Some(m) = self.machines.get(s.sel) {
+                    let name = m.name.clone();
+                    if !s.skip.remove(&name) {
+                        s.skip.insert(name);
+                    }
+                }
+            }
+            (Step::Machines, KeyCode::Char('a')) => self.popup = Some(Popup::Add(AddForm::default())),
+            (Step::Machines, code) => {
+                let len = self.machines.len();
+                Self::move_by(&mut s.sel, len, code);
+            }
+            (Step::FirstRound, KeyCode::Enter | KeyCode::Right | KeyCode::Char('l')) => self.finish_setup(),
+            _ => {}
         }
     }
 
@@ -402,13 +576,32 @@ impl App {
         self.pending = Some(Run { machine, command: None, here: false, relogin: false });
     }
 
-    fn toggle_ignore(&mut self, row: &Row) {
+    /// `i` ignores for good, `z` puts off until tomorrow. Pressing either on a
+    /// problem that's set aside brings it back.
+    fn set_aside(&mut self, row: &Row, later: bool) {
         let name = self.machines[row.machine].name.clone();
-        match self.ignored.toggle(&name, &row.problem.key) {
+        let key = row.problem.key.clone();
+        let result = if later {
+            self.ignored.later(&name, &key, now() + ignore::LATER)
+        } else {
+            self.ignored.toggle(&name, &key)
+        };
+        let title = &row.problem.title;
+        match result {
             Ok(true) => {
-                self.say(format!("Ignoring \"{}\" on {name}. Press . to show ignored problems.", row.problem.title))
+                if row.problem.severity > Severity::Info {
+                    self.aside.insert((name.clone(), key));
+                }
+                if later {
+                    self.say(format!("\"{title}\" on {name} comes back tomorrow."));
+                } else {
+                    self.say(format!("Ignoring \"{title}\" on {name}. Press . to see what you set aside."));
+                }
             }
-            Ok(false) => self.say(format!("\"{}\" on {name} shows again.", row.problem.title)),
+            Ok(false) => {
+                self.aside.remove(&(name.clone(), key));
+                self.say(format!("\"{title}\" on {name} is back in the queue."));
+            }
             Err(e) => self.say(format!("Couldn't save the ignore list: {e}")),
         }
         self.sel = self.sel.min(self.rows().len().saturating_sub(1));
@@ -431,6 +624,12 @@ impl App {
         self.start_round();
     }
 
+    /// Show one machine's problems (0 shows all), wrapping around.
+    fn show_machine(&mut self, to: usize) {
+        self.machine_sel = to % (self.machines.len() + 1);
+        self.sel = 0;
+    }
+
     fn key(&mut self, k: KeyEvent) {
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
             self.quit = true;
@@ -440,30 +639,62 @@ impl App {
             self.popup_key(popup, k);
             return;
         }
+        if self.setup.is_some() {
+            self.setup_key(k);
+            return;
+        }
+        let rows = self.rows();
+        if Self::move_by(&mut self.sel, rows.len(), k.code) {
+            return;
+        }
+        let row = rows.get(self.sel).cloned();
+        let n = self.machines.len() + 1;
         match k.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.popup = Some(Popup::Help),
             KeyCode::Char('r') => self.check_again(),
             KeyCode::Char('a') => self.popup = Some(Popup::Add(AddForm::default())),
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.focus = if self.focus == Focus::Machines { Focus::Problems } else { Focus::Machines };
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => self.show_machine(self.machine_sel + 1),
+            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => self.show_machine(self.machine_sel + n - 1),
+            KeyCode::Char(c @ '0'..='9') => {
+                let i = c as usize - '0' as usize;
+                if i < n {
+                    self.show_machine(i);
+                }
             }
-            KeyCode::Left | KeyCode::Char('h') => self.focus = Focus::Machines,
-            KeyCode::Right | KeyCode::Char('l') => self.focus = Focus::Problems,
+            KeyCode::Esc if self.machine_sel != 0 => self.show_machine(0),
             KeyCode::Char('.') => {
                 self.keep_selection(|app| app.show_ignored = !app.show_ignored);
-                let s = if self.show_ignored { "Showing ignored problems." } else { "Hiding ignored problems." };
+                let s = if self.show_ignored { "Showing what you set aside." } else { "Hiding what you set aside." };
                 self.say(s);
             }
-            // Back to every machine's problems.
-            KeyCode::Esc if self.machine_sel != 0 => {
-                self.machine_sel = 0;
-                self.sel = 0;
-            }
-            _ => match self.focus {
-                Focus::Machines => self.machines_key(k),
-                Focus::Problems => self.problems_key(k),
+            KeyCode::Enter => match (&row, self.only()) {
+                (Some(r), _) => self.open_details(r),
+                (None, Some(i)) => self.open_machine(i),
+                _ => {}
             },
+            KeyCode::Char('f') => match row {
+                Some(r) => self.ask_fix(self.machines[r.machine].name.clone(), r.problem),
+                None => self.say("Nothing to fix."),
+            },
+            KeyCode::Char('i') | KeyCode::Char('z') => {
+                if let Some(r) = &row {
+                    self.set_aside(r, k.code == KeyCode::Char('z'));
+                }
+            }
+            KeyCode::Char('s') => match self.current_machine() {
+                Some(i) => self.shell(self.machines[i].name.clone()),
+                None => self.say("Pick a machine first: tab goes through them."),
+            },
+            KeyCode::Char('m') => match self.current_machine() {
+                Some(i) => self.open_machine(i),
+                None => self.say("Pick a machine first: tab goes through them."),
+            },
+            KeyCode::Char('x') => match self.only() {
+                Some(i) => self.ask_remove(self.machines[i].name.clone()),
+                None => self.say("Show one machine first (tab), then x removes it."),
+            },
+            _ => {}
         }
     }
 
@@ -481,39 +712,6 @@ impl App {
         true
     }
 
-    fn machines_key(&mut self, k: KeyEvent) {
-        let len = self.machines.len() + 1;
-        if Self::move_by(&mut self.machine_sel, len, k.code) {
-            self.sel = 0;
-            return;
-        }
-        match (k.code, self.only()) {
-            (KeyCode::Enter, Some(i)) => self.open_machine(i),
-            (KeyCode::Enter, None) => self.focus = Focus::Problems,
-            (KeyCode::Char('s'), Some(i)) => self.shell(self.machines[i].name.clone()),
-            (KeyCode::Char('x'), Some(i)) => self.ask_remove(self.machines[i].name.clone()),
-            (KeyCode::Char('s' | 'x'), None) => self.say("Pick a machine first."),
-            _ => {}
-        }
-    }
-
-    fn problems_key(&mut self, k: KeyEvent) {
-        let rows = self.rows();
-        if Self::move_by(&mut self.sel, rows.len(), k.code) {
-            return;
-        }
-        let Some(row) = rows.get(self.sel).cloned() else { return };
-        let name = self.machines[row.machine].name.clone();
-        match k.code {
-            KeyCode::Enter => self.open_details(&row),
-            KeyCode::Char('f') => self.ask_fix(name, row.problem),
-            KeyCode::Char('s') => self.shell(name),
-            KeyCode::Char('i') => self.toggle_ignore(&row),
-            KeyCode::Char('m') => self.open_machine(row.machine),
-            _ => {}
-        }
-    }
-
     fn scroll(scroll: &mut u16, k: KeyCode) -> bool {
         *scroll = match k {
             KeyCode::Down | KeyCode::Char('j') => scroll.saturating_add(1),
@@ -528,11 +726,15 @@ impl App {
 
     fn popup_key(&mut self, popup: Popup, k: KeyEvent) {
         match popup {
-            Popup::Help => self.popup = None,
+            Popup::Help => match k.code {
+                KeyCode::Char('w') => self.open_setup(),
+                _ => self.popup = None,
+            },
             Popup::Confirm { machine, problem } => match k.code {
                 // Only a literal y runs a fix; Enter never does.
                 KeyCode::Char('y') => {
                     self.popup = None;
+                    self.fixing.insert((machine.clone(), problem.key.clone()));
                     let fix = problem.fix;
                     self.pending = Some(Run {
                         machine,
@@ -657,9 +859,13 @@ impl App {
                         .with_source(Source::Added(address)),
                 );
                 let i = self.machines.len() - 1;
+                if let Some(s) = &mut self.setup {
+                    s.sel = i;
+                    self.say(format!("Added {name}."));
+                    return;
+                }
                 self.machine_sel = i + 1;
                 self.sel = 0;
-                self.focus = Focus::Problems;
                 self.probe(i);
                 self.say(format!("Added {name}. Checking it now."));
             }
@@ -699,13 +905,9 @@ impl App {
         self.hits.borrow().iter().rev().find(|h| h.popup == popup && h.area.contains(p)).map(|h| h.act)
     }
 
-    /// The pane under the pointer, for the wheel.
-    fn pane_at(&self, x: u16, y: u16) -> Option<Focus> {
+    fn over_queue(&self, x: u16, y: u16) -> bool {
         let p = Position::new(x, y);
-        self.hits.borrow().iter().find_map(|h| match h.act {
-            Act::Pane(f) if !h.popup && h.area.contains(p) => Some(f),
-            _ => None,
-        })
+        self.hits.borrow().iter().any(|h| h.act == Act::Queue && !h.popup && h.area.contains(p))
     }
 
     fn mouse(&mut self, m: MouseEvent) {
@@ -719,12 +921,8 @@ impl App {
                     }
                     return;
                 }
-                if let Some(f) = self.pane_at(m.column, m.row) {
-                    self.focus = f;
-                    match f {
-                        Focus::Machines => self.machines_key(KeyEvent::from(code)),
-                        Focus::Problems => self.problems_key(KeyEvent::from(code)),
-                    }
+                if self.setup.as_ref().is_some_and(|s| s.step == Step::Machines) || self.over_queue(m.column, m.row) {
+                    self.key(KeyEvent::from(code));
                 }
             }
             _ => {}
@@ -739,6 +937,7 @@ impl App {
         self.last_click = act.map(|a| (Instant::now(), a));
         if let Some(popup) = &self.popup {
             match (popup, act) {
+                (Popup::Help, Some(Act::Key(k))) => self.key(KeyEvent::from(k)),
                 (Popup::Help, _) => self.popup = None,
                 (_, Some(Act::Key(k))) => self.key(KeyEvent::from(k)),
                 (Popup::Add(form), Some(Act::Field(f))) => {
@@ -754,19 +953,14 @@ impl App {
         }
         match act {
             Some(Act::Machine(i)) => {
-                let again = self.focus == Focus::Machines && self.machine_sel == i;
-                self.focus = Focus::Machines;
-                if self.machine_sel != i {
-                    self.machine_sel = i;
-                    self.sel = 0;
-                }
+                let again = self.machine_sel == i;
+                self.show_machine(i);
                 if (again || double) && i > 0 {
                     self.open_machine(i - 1);
                 }
             }
             Some(Act::Row(i)) => {
-                let again = self.focus == Focus::Problems && self.sel == i;
-                self.focus = Focus::Problems;
+                let again = self.sel == i;
                 self.sel = i;
                 if (again || double)
                     && let Some(row) = self.selected()
@@ -774,8 +968,13 @@ impl App {
                     self.open_details(&row);
                 }
             }
+            Some(Act::Pick(i)) => {
+                if let Some(s) = &mut self.setup {
+                    s.sel = i;
+                }
+                self.key(KeyEvent::from(KeyCode::Char(' ')));
+            }
             Some(Act::Key(k)) => self.key(KeyEvent::from(k)),
-            Some(Act::Pane(f)) => self.focus = f,
             _ => {}
         }
     }
@@ -869,15 +1068,19 @@ fn run_here(terminal: &mut DefaultTerminal, app: &App, run: &Run) -> std::io::Re
     Ok(code)
 }
 
-pub async fn run(terminal: &mut DefaultTerminal) -> anyhow::Result<()> {
+pub async fn run(terminal: &mut DefaultTerminal, setup: bool) -> anyhow::Result<()> {
     let sock = probe::runtime_dir()?;
     let (tx, mut rx) = unbounded_channel();
     let paused = Arc::new(AtomicBool::new(false));
     spawn_input(tx.clone(), paused.clone());
     let mut app = App::new(tx, sock);
+    if setup {
+        app.open_setup();
+    }
     app.machines = vec![machines::local()];
     app.start_round();
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // Fast enough for the spinners; drawing only sends what changed.
+    let mut tick = tokio::time::interval(Duration::from_millis(150));
     loop {
         app.hits.borrow_mut().clear();
         terminal.draw(|f| crate::ui::draw(f, &app))?;
@@ -926,12 +1129,14 @@ pub async fn run(terminal: &mut DefaultTerminal) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn machine(name: &str) -> Machine {
+    pub(crate) fn machine(name: &str) -> Machine {
         Machine::new(name, Target::Ssh(name.into()), "")
     }
+
+    pub(crate) const FULL_DISK: &str = "@@disk\n/dev/sda 41152736 39880000 1272736 97% /\n@@end\n";
 
     #[test]
     fn rows_are_ordered_by_urgency() {
@@ -981,7 +1186,21 @@ mod tests {
         assert_eq!(a.checked_at, Some(5));
     }
 
-    fn screen(app: &App, w: u16, h: u16) -> String {
+    #[test]
+    fn only_a_finished_check_clears_problems() {
+        let ig = Ignored::at(None);
+        let mut a = machine("a");
+        apply(&mut a, Ok(FULL_DISK.into()), 0);
+        let before = open_on(&a, &ig);
+        assert_eq!(before.len(), 1);
+        let mut failed = a.clone();
+        apply(&mut failed, Err(probe::explain_ssh_error("Connection timed out")), 1);
+        assert!(gone(&before, &failed, &ig).is_empty(), "an unreachable machine solves nothing");
+        apply(&mut a, Ok("@@end\n".into()), 2);
+        assert_eq!(gone(&before, &a, &ig), before);
+    }
+
+    pub(crate) fn screen(app: &App, w: u16, h: u16) -> String {
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         app.hits.borrow_mut().clear();
         t.draw(|f| crate::ui::draw(f, app)).unwrap();
@@ -992,19 +1211,19 @@ mod tests {
             .join("\n")
     }
 
-    fn test_app() -> App {
+    pub(crate) fn test_app() -> App {
         let (tx, _rx) = unbounded_channel();
         let mut app = App::new(tx, PathBuf::from("/nonexistent"));
         app.ignored = Ignored::at(None);
         let mut a = machine("nas");
-        apply(&mut a, Ok("@@disk\n/dev/sda 41152736 39880000 1272736 97% /\n@@end\n".into()), 0);
+        apply(&mut a, Ok(FULL_DISK.into()), 0);
         let mut b = machine("web");
         apply(&mut b, Ok("@@services\nsvc|failed|x.service|X\n@@reboot\nneeded=yes\n@@end\n".into()), 0);
         app.machines = vec![a, b];
         app
     }
 
-    fn click(app: &mut App, x: u16, y: u16) {
+    pub(crate) fn click(app: &mut App, x: u16, y: u16) {
         app.mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: x,
@@ -1014,7 +1233,7 @@ mod tests {
         app.last_click = None;
     }
 
-    fn find(text: &str, needle: &str) -> (u16, u16) {
+    pub(crate) fn find(text: &str, needle: &str) -> (u16, u16) {
         for (y, line) in text.lines().enumerate() {
             if let Some(b) = line.find(needle) {
                 return (line[..b].chars().count() as u16, y as u16);
@@ -1023,41 +1242,111 @@ mod tests {
         panic!("{needle:?} not on screen:\n{text}");
     }
 
+    pub(crate) fn press(app: &mut App, code: KeyCode) {
+        app.key(KeyEvent::from(code));
+    }
+
+    fn ch(app: &mut App, c: char) {
+        press(app, KeyCode::Char(c));
+    }
+
     #[test]
-    fn the_screen_groups_problems_by_urgency() {
+    fn the_queue_groups_problems_by_urgency() {
         let app = test_app();
-        let s = screen(&app, 100, 24);
+        let s = screen(&app, 100, 30);
         assert!(s.contains("rounds"), "{s}");
         assert!(s.contains("needs you now"), "{s}");
-        assert!(s.contains("machines"), "{s}");
         let (_, now) = find(&s, "needs you now");
-        let (_, disk) = find(&s, "nas  ");
+        let (_, disk) = find(&s, "/ is 97% full");
         assert!(disk > now, "{s}");
+        // The picked problem opens in place, with what to do about it.
+        assert!(s.contains("1.3 GB free"), "{s}");
+        assert!(s.contains("Enter shows what rounds sees"), "{s}");
+        // One with a fix shows its exact command.
+        let mut app = app;
+        press(&mut app, KeyCode::Down);
+        let s = screen(&app, 100, 30);
+        assert!(s.contains("$ "), "the fix command shows under the picked problem:\n{s}");
+        // No machines pane: machines are a strip across the top.
+        let (_, strip) = find(&s, "web");
+        assert!(strip < now, "{s}");
+    }
+
+    #[test]
+    fn tab_and_numbers_show_one_machine() {
+        let mut app = test_app();
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.only(), Some(0));
+        assert!(app.rows().iter().all(|r| r.machine == 0));
+        ch(&mut app, '2');
+        assert_eq!(app.only(), Some(1));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.only(), None, "tab wraps around to all machines");
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.only(), Some(1));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.only(), None);
+    }
+
+    #[test]
+    fn a_round_counts_what_went_away_and_what_you_set_aside() {
+        let mut app = test_app();
+        assert_eq!(app.progress(), (0, 3));
+        // You fix the disk on nas; the next check doesn't find it.
+        app.fixing.insert(("nas".into(), "disk:/".into()));
+        app.probed("nas", Ok("@@end\n".into()));
+        assert_eq!(app.done.len(), 1);
+        assert!(app.done[0].fixed && app.done[0].machine == "nas");
+        assert_eq!(app.progress(), (1, 3));
+        // z puts the reboot off until tomorrow.
+        let i = app.rows().iter().position(|r| r.problem.key == "reboot").unwrap();
+        app.sel = i;
+        ch(&mut app, 'z');
+        assert!(app.rows().iter().all(|r| r.problem.key != "reboot"));
+        assert_eq!(app.progress(), (2, 3));
+        let s = screen(&app, 100, 30);
+        assert!(s.contains("done this round"), "{s}");
+        assert!(s.contains("2 of 3"), "{s}");
+        // Pressing . and z again brings it back.
+        ch(&mut app, '.');
+        let i = app.rows().iter().position(|r| r.problem.key == "reboot").unwrap();
+        app.sel = i;
+        ch(&mut app, 'z');
+        ch(&mut app, '.');
+        assert!(app.rows().iter().any(|r| r.problem.key == "reboot"));
+        assert_eq!(app.progress(), (1, 3));
+    }
+
+    #[test]
+    fn a_fix_that_didnt_work_says_so() {
+        let mut app = test_app();
+        app.fixing.insert(("nas".into(), "disk:/".into()));
+        app.probed("nas", Ok(FULL_DISK.into()));
+        assert!(app.done.is_empty());
+        assert!(app.note.as_ref().is_some_and(|(n, _)| n.contains("still there")), "{:?}", app.note);
     }
 
     #[test]
     fn clicks_pick_rows_machines_and_hints() {
         let mut app = test_app();
-        let s = screen(&app, 100, 24);
+        let s = screen(&app, 100, 30);
         // The second problem row.
         let rows = app.rows();
-        let second = &app.machines[rows[1].machine].name.clone();
         let title = rows[1].problem.title.clone();
         let (x, y) = find(&s, &title);
         click(&mut app, x, y);
-        assert_eq!(app.sel, 1, "clicked {second}: {title}");
-        // A machine in the list.
-        let (x, y) = find(&s, "● web");
-        click(&mut app, x + 2, y);
-        assert_eq!(app.focus, Focus::Machines);
+        assert_eq!(app.sel, 1, "clicked {title}");
+        // A machine in the strip.
+        let (x, y) = find(&s, "web");
+        click(&mut app, x, y);
         assert_eq!(app.only(), Some(1));
         // The help hint in the footer.
-        let s = screen(&app, 100, 24);
+        let s = screen(&app, 100, 30);
         let (x, y) = find(&s, " ?  help");
         click(&mut app, x + 1, y);
         assert!(matches!(app.popup, Some(Popup::Help)));
         // Any click closes help.
-        screen(&app, 100, 24);
+        screen(&app, 100, 30);
         click(&mut app, 0, 0);
         assert!(app.popup.is_none());
     }
@@ -1075,7 +1364,7 @@ mod tests {
     #[test]
     fn the_add_form_takes_typing_and_paste() {
         let mut app = test_app();
-        app.key(KeyEvent::from(KeyCode::Char('a')));
+        ch(&mut app, 'a');
         assert!(matches!(app.popup, Some(Popup::Add(_))));
         app.handle(Msg::Input(Event::Paste("pi@10.0.0.7".into())));
         match &app.popup {
@@ -1087,8 +1376,18 @@ mod tests {
         }
         let s = screen(&app, 100, 30);
         assert!(s.contains("pi@10.0.0.7"), "{s}");
-        app.key(KeyEvent::from(KeyCode::Esc));
+        press(&mut app, KeyCode::Esc);
         assert!(app.popup.is_none());
+    }
+
+    #[test]
+    fn everything_clear_says_so() {
+        let mut app = test_app();
+        for m in &mut app.machines {
+            apply(m, Ok("@@end\n".into()), now());
+        }
+        let s = screen(&app, 100, 30);
+        assert!(s.contains("Nothing needs you"), "{s}");
     }
 
     #[test]

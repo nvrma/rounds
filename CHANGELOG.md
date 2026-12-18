@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+- **One queue you clear.** The machines pane is gone. Everything that needs you is one list, grouped as *needs you now*, *soon* and *good to know*. Pick a problem and it opens in place with what it means and the exact command that fixes it, so most of the time you never open a card.
+- **Machines as a strip** across the top, each with its count. `Tab` and `Shift-Tab` (or `h` `l`) go through them, `1`–`9` picks one, `0` or `Esc` shows all again. Click one to see only its problems, click it again for its card.
+- **A round you can finish.** The header counts what you've handled this round (*2 of 6 handled*), and *done this round* lists what went away, marked *fixed* when a fix from rounds did it. If a fix ran and the problem is still there, rounds says so.
+- **`z` for later.** It hides a problem until tomorrow, then it comes back by itself. `i` still ignores it for good.
+- **A first-run setup**, drawn in the terminal: a welcome with what rounds checks and what it found on this computer (ssh, your key, your ssh config, Tailscale), the machines to check with a tick for each, and the first round running live with a progress bar. `Esc` skips it, `rounds --setup` or `w` in the keys card opens it again, and `ROUNDS_NO_SETUP=1` turns it off.
+- When nothing needs you, the screen says so and when the next round starts.
+
 ## 0.2.0
 
 - **A new look.** A header with what needs you at a glance, problems grouped under *needs you now*, *needs you soon* and *good to know*, open lists instead of boxes, and key hints drawn as keys.
