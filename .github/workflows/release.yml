@@ -6,29 +6,39 @@ on:
   # A release published on GitHub builds its binaries too.
   release:
     types: [published]
+  # Auto release (auto-release.yml) calls this after it tags a new version.
+  workflow_call:
+    inputs:
+      tag:
+        description: The tag to build, such as v0.3.0
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 # A release made on GitHub also pushes its tag, so only one build runs per version.
 concurrency:
-  group: release-${{ github.ref_name }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   create-release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --title "rounds $GITHUB_REF_NAME" --generate-notes --verify-tag
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --title "rounds $TAG" --generate-notes --verify-tag
 
   build:
     needs: create-release
@@ -44,6 +54,8 @@ jobs:
           - { target: aarch64-apple-darwin, os: macos-latest, cross: false }
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -74,4 +86,4 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" "rounds-${{ matrix.target }}.tar.gz" "rounds-${{ matrix.target }}.tar.gz.sha256" --clobber
+        run: gh release upload "$TAG" "rounds-${{ matrix.target }}.tar.gz" "rounds-${{ matrix.target }}.tar.gz.sha256" --clobber
