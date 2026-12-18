@@ -519,6 +519,9 @@ impl App {
                 if n == 1 { "" } else { "s" }
             ));
         }
+        // The choices are saved now, so quitting during the first round
+        // doesn't bring the welcome back next time.
+        crate::onboarding::mark_done();
         for i in 0..self.machines.len() {
             if !matches!(self.machines[i].state, State::Checking) {
                 self.probe(i);

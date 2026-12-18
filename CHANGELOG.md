@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Quitting during the first round no longer brings the welcome back the next time you start rounds. Setup counts as done once you've picked your machines.
+
 ## 0.3.0
 
 - **One queue you clear.** The machines pane is gone. Everything that needs you is one list, grouped as *needs you now*, *soon* and *good to know*. Pick a problem and it opens in place with what it means and the exact command that fixes it, so most of the time you never open a card.
