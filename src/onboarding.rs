@@ -292,9 +292,15 @@ fn machines(buf: &mut Buffer, app: &App, setup: &Setup, body: Rect, footer: u16)
             found.push(if k == "this computer" { words.to_string() } else { format!("{n} {words}") });
         }
     }
-    let sub = format!("Found {}. Untick any you don't want.", found.join(", "));
+    let sub = format!("Found {}.", found.join(", "));
     put(buf, area.x, area.y + 1, Line::styled(sub, st(SECONDARY)), w);
-    put(buf, area.x, area.y + 2, Line::styled("rounds hides those; rounds unhide <name> brings one back.", faint()), w);
+    put(
+        buf,
+        area.x,
+        area.y + 2,
+        Line::styled("Untick any you don't want; rounds unhide <name> brings one back.", faint()),
+        w,
+    );
     let list = Rect::new(area.x, area.y + 4, w, area.height.saturating_sub(6));
     let name_w = ms.iter().map(|m| m.name.chars().count()).max().unwrap_or(0).clamp(6, 18);
     let visible = list.height as usize;

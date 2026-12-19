@@ -1,4 +1,6 @@
 mod app;
+#[cfg(test)]
+mod capture;
 mod checks;
 mod hosts;
 mod ignore;

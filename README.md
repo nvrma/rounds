@@ -6,34 +6,23 @@
 
 [![CI](https://github.com/nvrma/rounds/actions/workflows/ci.yml/badge.svg)](https://github.com/nvrma/rounds/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/nvrma/rounds?sort=semver)](https://github.com/nvrma/rounds/releases)
+[![Platforms](https://img.shields.io/badge/runs_on-Linux%20·%20macOS%20·%20Windows-555)](#install)
+[![Downloads](https://img.shields.io/github/downloads/nvrma/rounds/total?color=555)](https://github.com/nvrma/rounds/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[**Website & docs**](https://nakulv.com/rounds/) · [Releases](https://github.com/nvrma/rounds/releases) · [Release notes](https://nakulv.com/rounds/releases/)
+**[Website & docs](https://nakulv.com/rounds/)** · [Install](#install) · [What it checks](#what-it-checks) · [Releases](https://github.com/nvrma/rounds/releases) · [Release notes](https://nakulv.com/rounds/releases/)
+
+<img src="docs/screens/tour.svg" alt="A short loop through rounds: the first-run welcome, picking which machines to check, the queue of what needs you across four machines, a failed caddy service opened with its fix, its details with the last log lines, and the fix waiting for a yes." width="880">
+
+<sub>The app itself, drawn from four made-up machines: a NAS, a web server, a Raspberry Pi and a VPS.</sub>
 
 </div>
 
-```
- ◉ rounds   ✗ 4 now   ! 2 soon        round ▱▱▱▱▱▱ 0 of 6 handled  ·  4 machines · checked just now
-────────────────────────────────────────────────────────────────────────────────────────────────────
-  all 6 │ ● nas 2 │ ● web 3 │ ● pi 1 │ ● vps │
+<br>
 
- needs you now ─────────────────────────────────────────────────────────────────────────────────  4
-   ✗ nas  /srv is 97% full
- ▌ ✗ web  caddy.service failed
- ▌        Caddy web server
- ▌        This service stopped with an error and isn't running. The details show its last log
- ▌        lines, which usually say why.
- ▌        $ sudo systemctl restart -- caddy.service
- ▌         enter  details   f  fix   z  later   i  ignore   s  shell
-
-   ✗ web  Certificate for example.net expires in 6 days                                      f fix
-   ✗ pi   homeassistant keeps restarting                                                     f fix
-
- needs you soon ────────────────────────────────────────────────────────────────────────────────  2
-   ! nas  2 security updates (4 in all)                                                      f fix
-   ! web  Needs a reboot                                                                     f fix
-
-  tab  next machine   a  add   r  check again   ?  help   q  quit
+```sh
+curl -fsSL https://nakulv.com/rounds/install.sh | sh      # macOS and Linux
+irm https://nakulv.com/rounds/install.ps1 | iex           # Windows, in PowerShell
 ```
 
 You run a few machines: a homelab box, a NAS, a Raspberry Pi, a VPS or two. Each one has a disk that fills up, updates that pile up, a reboot it's waiting for, a service that quietly died, a container stuck restarting and a certificate counting down. Finding out means logging in to each one and running five commands.
@@ -47,6 +36,25 @@ There's nothing to set up and nothing to install on your machines:
 - **Your machines are found for you:** this computer, every `Host` in `~/.ssh/config` and, if you use [Tailscale](https://tailscale.com), your machines on the tailnet. Press `a` to add any other machine by its address.
 - **Nothing runs on them but a short read-only shell script**, sent over your own `ssh` each round. No agent, no daemon, no open port, no account.
 - **It checks again every 5 minutes** while it's open, or whenever you press `r`.
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screens/details.svg" alt="The details of a failed caddy service: what it means, the fix, and its last log lines"></td>
+<td width="50%"><img src="docs/screens/machine.svg" alt="The card for the nas machine: where it came from, its system, and what rounds can check there"></td>
+</tr>
+<tr>
+<td align="center"><sub><kbd>enter</kbd> shows what rounds sees: logs, status, the biggest folders</sub></td>
+<td align="center"><sub><kbd>m</kbd> shows a machine: its system, and what can and can't be checked</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screens/fix.svg" alt="A fix waiting for a yes: the exact command rounds will run on web"></td>
+<td><img src="docs/screens/setup-machines.svg" alt="The setup step that lists the machines rounds found, to untick any"></td>
+</tr>
+<tr>
+<td align="center"><sub><kbd>f</kbd> shows the exact command, and runs it only after <kbd>y</kbd></sub></td>
+<td align="center"><sub>A short first-run setup finds your machines for you</sub></td>
+</tr>
+</table>
 
 ## Install
 
@@ -195,6 +203,16 @@ rounds reads `~/.ssh/config`, including every file pulled in with `Include`, and
 ## Contributing
 
 Bug reports, ideas and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Security problems go by email, as [SECURITY.md](SECURITY.md) says.
+
+## More terminal tools
+
+rounds is one of three small, fast terminal apps that work the same way: one screen, mouse and keyboard, your terminal's own colours, on Linux, macOS and Windows.
+
+| | |
+|---|---|
+| **[drawer](https://github.com/nvrma/drawer)** | Your SSH machines, a live shell and their files on one screen. |
+| **rounds** | What needs you across all your machines, with the fix one key away. |
+| **[remold](https://github.com/nvrma/remold)** | Convert and shrink any file, without touching the original. |
 
 ## License
 
