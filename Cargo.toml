@@ -1,6 +1,6 @@
 [package]
 name = "rounds"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 description = "One terminal screen for everything you run: what needs you across all your machines, with the fix one key away"
@@ -9,7 +9,7 @@ license = "MIT"
 repository = "https://github.com/nvrma/rounds"
 homepage = "https://nakulv.com/rounds/"
 readme = "README.md"
-keywords = ["ssh", "tui", "monitoring", "homelab", "sysadmin"]
+keywords = ["ssh", "tui", "monitoring", "homelab", "windows"]
 categories = ["command-line-utilities"]
 exclude = [".github/"]
 
