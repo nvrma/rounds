@@ -1,0 +1,24 @@
+name: Something doesn't work
+description: A check that's wrong, a machine that won't connect, a screen that looks wrong, a crash.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you got. For a wrong check, say what the machine really has.
+    validations:
+      required: true
+  - type: textarea
+    id: probe
+    attributes:
+      label: The machine
+      description: Its system (Debian 12, Ubuntu 24.04, macOS 15…) and, for a wrong check, the matching part of `rounds --check`. Leave out anything private.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version and system
+      placeholder: rounds 0.4.0 on macOS 15, in Ghostty
+    validations:
+      required: true

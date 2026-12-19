@@ -1,0 +1,11 @@
+name: An idea
+description: A check, a fix or a change that would make rounds better.
+labels: [idea]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What you'd like
+      description: What you'd want rounds to notice or do, and on what kind of machine.
+    validations:
+      required: true

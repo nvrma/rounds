@@ -192,6 +192,10 @@ rounds reads `~/.ssh/config`, including every file pulled in with `Include`, and
 
 **Does it work on Windows?** Yes, since 0.4.0, on Windows 10 and 11, best in Windows Terminal. rounds checks your Linux and macOS machines from Windows over ssh. Two things differ: the Windows computer itself isn't checked, because the checks are a POSIX shell script, and Windows' OpenSSH can't share a login, so a machine needs a key or ssh-agent to be checked in the background (`f` sets up your key). rounds also works inside WSL like on Linux.
 
+## Contributing
+
+Bug reports, ideas and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Security problems go by email, as [SECURITY.md](SECURITY.md) says.
+
 ## License
 
 [MIT](LICENSE) © Nakul Verma
