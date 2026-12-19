@@ -1,9 +1,11 @@
 name: Auto release
 
 # When CI passes on main and the version in Cargo.toml has gone up, tag that
-# commit, publish a GitHub release with the CHANGELOG section as its notes,
-# and build and attach the binaries. Nothing happens when the version is
-# unchanged, so ordinary pushes to main never release.
+# commit, make a draft GitHub release with the CHANGELOG section as its notes,
+# build and attach the binaries, and only then publish it. So nobody sees a
+# release, and the installer never picks one, before every download is there.
+# Nothing happens when the version is unchanged, so ordinary pushes to main
+# never release.
 on:
   workflow_run:
     workflows: [CI]
@@ -38,7 +40,7 @@ jobs:
         run: |
           tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref | sub("^refs/tags/"; "")')
           sh .github/scripts/release-plan.sh "$tags" | tee -a "$GITHUB_OUTPUT"
-      - name: Tag the commit and publish the release
+      - name: Tag the commit and make a draft release
         if: steps.plan.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -46,13 +48,17 @@ jobs:
           PRERELEASE: ${{ steps.plan.outputs.prerelease }}
           SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          set -- --title "rounds $TAG" --target "$SHA"
+          # A draft has no tag of its own, so make the tag first; the build
+          # checks out this tag.
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" >/dev/null
+          set -- --title "rounds $TAG" --verify-tag --draft
           if [ -s release-notes.md ]; then set -- "$@" --notes-file release-notes.md; else set -- "$@" --generate-notes; fi
           if [ "$PRERELEASE" = true ]; then set -- "$@" --prerelease; fi
           gh release create "$TAG" "$@"
 
   # A release made with the workflow's own token doesn't start other
-  # workflows, so the binaries are built here by calling the release workflow.
+  # workflows, so the binaries are built here by calling the release workflow,
+  # which publishes the draft once every build is attached.
   binaries:
     needs: plan
     if: needs.plan.outputs.release == 'true'
