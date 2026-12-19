@@ -892,6 +892,9 @@ fn draw_add(f: &mut Frame, app: &App, area: Rect, form: &AddForm) {
     put(buf, inner.x, inner.y + 6, Line::styled("what the list calls it", faint()), w);
     let say = match &form.error {
         Some(e) => Line::styled(e.clone(), bold(st(ERR))),
+        None if cfg!(windows) => {
+            Line::styled("rounds keeps it in %APPDATA%\\rounds\\machines. Nothing is installed on it.", faint())
+        }
         None => Line::styled("rounds keeps it in ~/.config/rounds/machines. Nothing is installed on it.", faint()),
     };
     Paragraph::new(say).wrap(Wrap { trim: true }).render(Rect::new(inner.x, inner.y + 8, w, 2), buf);

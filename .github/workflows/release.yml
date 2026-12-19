@@ -52,6 +52,8 @@ jobs:
           - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, cross: true }
           - { target: x86_64-apple-darwin, os: macos-latest, cross: false }
           - { target: aarch64-apple-darwin, os: macos-latest, cross: false }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, cross: false }
+          - { target: aarch64-pc-windows-msvc, os: windows-latest, cross: false }
     steps:
       - uses: actions/checkout@v5
         with:
@@ -76,17 +78,30 @@ jobs:
             cargo build --release --locked --target ${{ matrix.target }}
           fi
       - name: Package and checksum
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           archive="rounds-${{ matrix.target }}.tar.gz"
           tar -czf "$archive" -C "target/${{ matrix.target }}/release" rounds
           if command -v sha256sum >/dev/null; then sha256sum "$archive" > "$archive.sha256"; else shasum -a 256 "$archive" > "$archive.sha256"; fi
           cat "$archive.sha256"
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+      # Windows gets a zip with rounds.exe, checksummed in the same format.
+      - name: Package and checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = "rounds-${{ matrix.target }}.zip"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/rounds.exe" -DestinationPath $archive
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+          "$hash  $archive" | Out-File -Encoding ascii -NoNewline "$archive.sha256"
+          Get-Content "$archive.sha256"
+          "ARCHIVE=$archive" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Upload to the release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" "rounds-${{ matrix.target }}.tar.gz" "rounds-${{ matrix.target }}.tar.gz.sha256" --clobber
+        run: gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
 
   # Publish only once every build is attached, so a release never shows up
   # with missing downloads. If a build fails, the release stays a draft; run
@@ -101,8 +116,8 @@ jobs:
         run: |
           count=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')
           echo "$TAG has $count assets"
-          if [ "$count" -lt 8 ]; then
-            echo "Expected 8 assets, so the release stays a draft" >&2
+          if [ "$count" -lt 12 ]; then
+            echo "Expected 12 assets, so the release stays a draft" >&2
             exit 1
           fi
           if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ]; then

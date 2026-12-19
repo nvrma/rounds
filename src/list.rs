@@ -37,8 +37,12 @@ pub struct List {
     lines: Vec<String>,
 }
 
-/// `~/.config/rounds`, or under `$XDG_CONFIG_HOME`.
+/// `~/.config/rounds`, or under `$XDG_CONFIG_HOME`; `%APPDATA%\rounds` on
+/// Windows.
 pub fn config_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return dirs::config_dir().map(|d| d.join("rounds"));
+    }
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

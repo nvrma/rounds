@@ -102,6 +102,9 @@ impl Machine {
             Source::Added(a) => Address::parse(a).map(|a| a.copy_id_args()).unwrap_or_else(|_| vec![dest.into()]),
             _ => vec![dest.into()],
         };
+        if cfg!(windows) {
+            return key_setup_windows(&args);
+        }
         let mut copy = vec!["ssh-copy-id".to_string()];
         if let Some(f) = hosts::config_override() {
             copy.push("-F".into());
@@ -117,6 +120,20 @@ impl Machine {
     /// Connect once in this terminal, to see and accept the host key.
     fn first_connect(&self) -> Option<String> {
         let dest = self.dest()?;
+        if cfg!(windows) {
+            // PowerShell can drop a `--` before a program's arguments, so
+            // a name that looks like an option is never passed at all.
+            if dest.starts_with('-') {
+                return None;
+            }
+            let mut cmd = vec!["ssh".to_string()];
+            if let Some(f) = hosts::config_override() {
+                cmd.push("-F".into());
+                cmd.push(ps_quote(&f.to_string_lossy()));
+            }
+            cmd.extend(["-o".into(), "BatchMode=no".into(), ps_quote(dest), "exit".into()]);
+            return Some(cmd.join(" "));
+        }
         let mut cmd = vec!["ssh".to_string()];
         if let Some(f) = hosts::config_override() {
             cmd.push("-F".into());
@@ -188,6 +205,40 @@ impl Machine {
     }
 }
 
+/// Quote a word for PowerShell: safe characters as they are, anything else
+/// in single quotes, where nothing is special but a doubled quote.
+pub fn ps_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./@:+=,".contains(c)) && !s.starts_with('-') {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "''"))
+    }
+}
+
+/// Windows has no ssh-copy-id: make a key if there is none, then append the
+/// public half to the machine's authorized_keys over ssh, in PowerShell.
+fn key_setup_windows(args: &[String]) -> Option<String> {
+    if args.last().is_some_and(|a| a.starts_with('-')) {
+        return None;
+    }
+    let mut ssh = vec!["ssh".to_string()];
+    if let Some(f) = hosts::config_override() {
+        ssh.push("-F".into());
+        ssh.push(ps_quote(&f.to_string_lossy()));
+    }
+    ssh.extend(args.iter().map(|a| if a.starts_with('-') { a.clone() } else { ps_quote(a) }));
+    // The remote side: a blank line first in case the file doesn't end in
+    // one, and carriage returns from Windows taken out.
+    ssh.push(
+        "'umask 077; mkdir -p ~/.ssh && echo >> ~/.ssh/authorized_keys && tr -d ''\\r'' >> ~/.ssh/authorized_keys'"
+            .into(),
+    );
+    Some(format!(
+        "if (-not (Test-Path $HOME\\.ssh\\id_*.pub)) {{ New-Item -ItemType Directory -Force $HOME\\.ssh | Out-Null; ssh-keygen -t ed25519 -f $HOME\\.ssh\\id_ed25519 }}; Get-Content (Get-Item $HOME\\.ssh\\id_*.pub | Select-Object -First 1) | {}",
+        ssh.join(" ")
+    ))
+}
+
 fn is_forge(h: &Host) -> bool {
     let host = h.hostname.as_deref().unwrap_or(&h.alias).to_ascii_lowercase();
     h.user.as_deref() == Some("git") || FORGES.iter().any(|f| host == *f || host.ends_with(&format!(".{f}")))
@@ -207,7 +258,8 @@ pub fn local() -> Machine {
 
 /// Is this computer listed? Off with ROUNDS_NO_LOCAL, or when you hid it.
 pub fn local_shown(list: &List) -> bool {
-    std::env::var_os("ROUNDS_NO_LOCAL").is_none_or(|v| v.is_empty()) && !list.hidden.contains("local")
+    // The checks are a POSIX shell script, which Windows can't run.
+    !cfg!(windows) && std::env::var_os("ROUNDS_NO_LOCAL").is_none_or(|v| v.is_empty()) && !list.hidden.contains("local")
 }
 
 /// The machine list, in a stable order: this computer, the ssh config's
@@ -291,6 +343,18 @@ pub fn from_hosts(hosts: Vec<Host>) -> Vec<Machine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_key_setup_is_powershell() {
+        assert_eq!(ps_quote("pi@10.0.0.7"), "pi@10.0.0.7");
+        assert_eq!(ps_quote("it's"), "'it''s'");
+        assert_eq!(ps_quote("-oProxyCommand=x"), "'-oProxyCommand=x'");
+        let cmd = key_setup_windows(&["-p".into(), "2222".into(), "nv@pi".into()]).unwrap();
+        assert!(cmd.starts_with("if (-not (Test-Path $HOME\\.ssh\\id_*.pub))"), "{cmd}");
+        assert!(cmd.contains("| ssh -p 2222 nv@pi 'umask 077;"), "{cmd}");
+        assert!(cmd.ends_with("tr -d ''\\r'' >> ~/.ssh/authorized_keys'"), "{cmd}");
+        assert_eq!(key_setup_windows(&["-oProxyCommand=x".into()]), None);
+    }
     use crate::tailscale::Device;
 
     fn host(alias: &str, hostname: &str, user: Option<&str>) -> Host {

@@ -50,11 +50,19 @@ There's nothing to set up and nothing to install on your machines:
 
 ## Install
 
+**macOS and Linux:**
+
 ```sh
 curl -fsSL https://nakulv.com/rounds/install.sh | sh
 ```
 
-The script downloads the prebuilt binary for your system (Linux or macOS, x86_64 or ARM64), checks its SHA-256 checksum and installs it to `~/.local/bin`, with no `sudo`. Set `ROUNDS_INSTALL_DIR` to put it somewhere else. You can [read the script first](install.sh).
+**Windows 10 and 11** (in PowerShell):
+
+```powershell
+irm https://nakulv.com/rounds/install.ps1 | iex
+```
+
+The scripts download the prebuilt binary for your system (Linux, macOS or Windows, x86_64 or ARM64), check its SHA-256 checksum and install it for you only, with no `sudo` or administrator: to `~/.local/bin`, or on Windows to `%LOCALAPPDATA%\Programs\rounds`, which is added to your PATH. Set `ROUNDS_INSTALL_DIR` to put it somewhere else. You can read [install.sh](install.sh) or [install.ps1](install.ps1) first.
 
 <details>
 <summary>Other ways to install</summary>
@@ -75,7 +83,7 @@ cargo build --release
 
 </details>
 
-rounds needs the OpenSSH client (`ssh`), which almost every Linux and macOS system already has. The machines you check need `ssh` and a POSIX `sh`, and that's all.
+rounds needs the OpenSSH client (`ssh`), which almost every Linux and macOS system already has, and Windows 10 and 11 too (if `ssh` isn't found, add **OpenSSH Client** in Settings › System › Optional features). The machines you check need `ssh` and a POSIX `sh`, and that's all.
 
 ## What it checks
 
@@ -118,7 +126,7 @@ Fixes and shells run right in your terminal, so `sudo` can ask for your password
 1. Run `rounds`. The first time, a short setup shows what rounds found on this computer (ssh, your key, your ssh config, Tailscale), lists the machines it will check so you can untick any, and runs your first round while you watch. `Esc` skips it; `rounds --setup` brings it back.
 2. **Add a machine** that isn't in `~/.ssh/config` or Tailscale: press `a` and type its address (`pi@10.0.0.7`, `admin@nas.lan:2222`), or run `rounds add pi@10.0.0.7`.
 3. **Set up access** where rounds can't log in yet:
-   - **Needs a login:** press `f`. rounds creates an SSH key if you have none and copies it to the machine with `ssh-copy-id`; you type the machine's password once. Or press `s` to log in once; rounds reuses that login for 15 minutes.
+   - **Needs a login:** press `f`. rounds creates an SSH key if you have none and copies it to the machine with `ssh-copy-id` (on Windows, with `ssh` in PowerShell); you type the machine's password once. Or press `s` to log in once; rounds reuses that login for 15 minutes (not on Windows, whose OpenSSH can't share a login).
    - **Host key isn't trusted yet:** press `f` to connect once, check the fingerprint and accept it.
    - **Can't see the containers:** press `f` to add your account to the `docker` group (that access is as strong as root, so only do it on machines you own). It takes effect at your next login, and rounds logs in again for you.
 4. Press `m` on any machine to see what rounds checks there, and what's missing (no `openssl`, no access to Docker…).
@@ -133,7 +141,7 @@ rounds unhide old-vps           # show it again
 rounds machines                 # every machine and where it comes from
 ```
 
-Added and hidden machines are kept in `~/.config/rounds/machines`, one per line (`name address`, or `-name` to hide). You can edit it by hand.
+Added and hidden machines are kept in `~/.config/rounds/machines` (`%APPDATA%\rounds\machines` on Windows), one per line (`name address`, or `-name` to hide). You can edit it by hand.
 
 ### In cron or scripts
 
@@ -149,12 +157,12 @@ checks every machine once, prints what needs you, and exits `0` when nothing doe
 - **Your OpenSSH does the connecting**, so host keys are checked against `~/.ssh/known_hosts` and keys, `ssh-agent`, `ProxyJump` and `Match` work as they do in plain `ssh`. Checks run in `BatchMode`, so they can never prompt you or accept a new host key.
 - **Passwords never touch rounds.** You type them into ssh's or sudo's own prompt.
 - **`sudo` only when it needs no password, and only to read.** A few checks use `sudo -n` when the plain command isn't allowed: `docker ps`, reading certificates under `/etc/letsencrypt`, and `du` for the details view. If `sudo` would ask for a password, it's skipped.
-- **Private connection sharing.** Logins are shared through OpenSSH control sockets in a private folder (`$XDG_RUNTIME_DIR/rounds`, mode `0700`, ownership checked), and closed when you quit.
+- **Private connection sharing.** Logins are shared through OpenSSH control sockets in a private folder (`$XDG_RUNTIME_DIR/rounds`, mode `0700`, ownership checked), and closed when you quit. Windows' OpenSSH has no control sockets, so there each check logs in on its own, still in `BatchMode`.
 - **Tailscale is only read.** rounds runs `tailscale status --json` and nothing else.
 
 ## Updating
 
-Run the install command again; it replaces the binary with the latest release. To pin a version, set `ROUNDS_VERSION`, for example `ROUNDS_VERSION=v0.1.0`. To uninstall, delete `~/.local/bin/rounds` and `~/.config/rounds`.
+Run the install command again; it replaces the binary with the latest release. On Windows, run the PowerShell command again. To pin a version, set `ROUNDS_VERSION`, for example `ROUNDS_VERSION=v0.4.0`. To uninstall, delete `~/.local/bin/rounds` and `~/.config/rounds` (on Windows, `%LOCALAPPDATA%\Programs\rounds` and `%APPDATA%\rounds`).
 
 ## Configuration
 
@@ -182,7 +190,7 @@ rounds reads `~/.ssh/config`, including every file pulled in with `Include`, and
 
 **Can I select text in the terminal?** Most terminals let you hold `Shift` (or `Option` on macOS) while you drag. Or start rounds with `ROUNDS_NO_MOUSE=1`.
 
-**Does it work on Windows?** Not yet. It may work under WSL.
+**Does it work on Windows?** Yes, since 0.4.0, on Windows 10 and 11, best in Windows Terminal. rounds checks your Linux and macOS machines from Windows over ssh. Two things differ: the Windows computer itself isn't checked, because the checks are a POSIX shell script, and Windows' OpenSSH can't share a login, so a machine needs a key or ssh-agent to be checked in the background (`f` sets up your key). rounds also works inside WSL like on Linux.
 
 ## License
 

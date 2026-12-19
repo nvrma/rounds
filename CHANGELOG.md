@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0
+
+- **Windows.** rounds runs on Windows 10 and 11, on x86_64 and ARM64, best in Windows Terminal, and checks your Linux and macOS machines over the OpenSSH client that comes with Windows. Install it from PowerShell:
+  ```powershell
+  irm https://nakulv.com/rounds/install.ps1 | iex
+  ```
+  Two things differ on Windows. The Windows computer itself isn't in the list, because the checks are a POSIX shell script. And Windows' OpenSSH can't share a login, so each check logs in on its own: a machine needs a key or ssh-agent to be checked in the background. `f` sets up your key there, with `ssh` in PowerShell instead of `ssh-copy-id`.
+- Your list of machines and what you've ignored live in `%APPDATA%\rounds` on Windows.
+- Releases now include Windows downloads (`.zip`, with checksums).
+
 ## 0.3.1
 
 - Quitting during the first round no longer brings the welcome back the next time you start rounds. Setup counts as done once you've picked your machines.

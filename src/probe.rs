@@ -7,12 +7,13 @@
 //! the login it makes is shared with the checks through a private control
 //! socket until rounds quits.
 
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use tokio::io::AsyncWriteExt;
 
 pub const SCRIPT: &str = include_str!("probe.sh");
@@ -81,7 +82,11 @@ pub fn explain_ssh_error(stderr: &str) -> Failure {
     if e.contains("permission denied") || e.contains("too many authentication failures") {
         return Failure::new(
             "Needs a login",
-            "rounds checks in the background, so it can't type a password. Press f to set up your SSH key on the machine, so it never asks again. Or press s to log in once: rounds reuses that login for 15 minutes.",
+            if SHARED {
+                "rounds checks in the background, so it can't type a password. Press f to set up your SSH key on the machine, so it never asks again. Or press s to log in once: rounds reuses that login for 15 minutes."
+            } else {
+                "rounds checks in the background, so it can't type a password. Press f to set up your SSH key on the machine, so it never asks again."
+            },
         )
         .kind(FailKind::Login);
     }
@@ -110,9 +115,23 @@ pub fn explain_ssh_error(stderr: &str) -> Failure {
     f
 }
 
+/// Whether a login is shared with the checks through an OpenSSH control
+/// socket. Windows' OpenSSH can't multiplex, so there every check logs in on
+/// its own, which needs a key or ssh-agent.
+pub const SHARED: bool = cfg!(unix);
+
+/// Windows has no control sockets: a folder of rounds' own, and nothing more.
+#[cfg(not(unix))]
+pub fn runtime_dir() -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join("rounds");
+    std::fs::create_dir_all(&dir).context("cannot create rounds' temp folder")?;
+    Ok(dir)
+}
+
 /// Private directory for control sockets: $XDG_RUNTIME_DIR/rounds, or
 /// /tmp/rounds-<uid>. Refuses a directory that is a symlink, not ours, or
 /// open to anyone else.
+#[cfg(unix)]
 pub fn runtime_dir() -> Result<PathBuf> {
     let uid = unsafe { libc::getuid() };
     let dir = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
@@ -126,7 +145,7 @@ pub fn runtime_dir() -> Result<PathBuf> {
     }
     let md = std::fs::symlink_metadata(&dir)?;
     if !md.is_dir() || md.uid() != uid {
-        bail!("{} is not a directory owned by you", dir.display());
+        anyhow::bail!("{} is not a directory owned by you", dir.display());
     }
     if md.permissions().mode() & 0o077 != 0 {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
@@ -136,6 +155,9 @@ pub fn runtime_dir() -> Result<PathBuf> {
 
 /// Options that share one login per machine through the socket directory.
 fn shared(sock: &Path) -> Vec<String> {
+    if !SHARED {
+        return Vec::new();
+    }
     vec![
         "-o".into(),
         "ControlMaster=auto".into(),
@@ -157,7 +179,15 @@ fn background(dest: &str, sock: &Path) -> tokio::process::Command {
         "--",
         dest,
     ]);
+    quiet(&mut cmd);
     cmd
+}
+
+/// No console window flashes up for a background check on Windows.
+fn quiet(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let _ = cmd;
 }
 
 /// Run `script` with `sh -s` on the target, fed on stdin. Returns stdout, or
@@ -228,6 +258,20 @@ pub async fn look(target: &Target, sock: &Path, command: &str) -> Result<String,
 /// sudo), and its login is then shared with the checks.
 pub fn interactive(target: &Target, sock: &Path, command: Option<&str>) -> std::process::Command {
     match (target, command) {
+        (Target::Local, None) if cfg!(windows) => {
+            let mut c = std::process::Command::new("powershell");
+            c.arg("-NoLogo");
+            if let Some(home) = dirs::home_dir() {
+                c.current_dir(home);
+            }
+            c
+        }
+        // Fixes for this computer are written for PowerShell on Windows.
+        (Target::Local, Some(cmd)) if cfg!(windows) => {
+            let mut c = std::process::Command::new("powershell");
+            c.args(["-NoProfile", "-Command", cmd]);
+            c
+        }
         (Target::Local, None) => {
             let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
             let mut c = std::process::Command::new(shell);
@@ -256,6 +300,9 @@ pub fn interactive(target: &Target, sock: &Path, command: Option<&str>) -> std::
 
 /// Close a machine's shared login, if one is open. Best effort.
 pub fn close(dest: &str, sock: &Path) {
+    if !SHARED {
+        return;
+    }
     let _ = std::process::Command::new("ssh")
         .args(crate::hosts::base_args())
         .arg("-o")
@@ -270,6 +317,7 @@ pub fn close(dest: &str, sock: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::checks::Report;
 
     #[test]
@@ -295,6 +343,7 @@ mod tests {
         assert_eq!(other.explain, "ssh said: kex_exchange_identification: read: Connection reset by peer");
     }
 
+    #[cfg(unix)]
     #[test]
     fn script_is_valid_sh() {
         let out = std::process::Command::new("sh").arg("-n").arg("-c").arg(SCRIPT).output().unwrap();
@@ -302,6 +351,7 @@ mod tests {
     }
 
     /// The real probe, on the computer running the tests (Linux or macOS).
+    #[cfg(unix)]
     #[tokio::test]
     async fn probes_this_computer() {
         let dir = tempfile::tempdir().unwrap();
@@ -316,6 +366,7 @@ mod tests {
         let _ = crate::checks::problems(&r, chrono::Utc::now().timestamp());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn looks_report_errors_as_text() {
         let dir = tempfile::tempdir().unwrap();
