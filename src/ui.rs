@@ -235,7 +235,7 @@ fn draw_header(buf: &mut Buffer, app: &App, area: Rect) {
         st(OK)
     };
     let mut spans = vec![Span::styled(" ◉ ", bold(dot)), Span::styled("rounds", bold(st(TEXT))), Span::raw("   ")];
-    if crit + warn == 0 {
+    if crit + warn == 0 && app.machines.iter().all(|m| m.checked_at.is_some()) {
         spans.push(Span::styled("✓ nothing needs you", st(OK)));
         spans.push(Span::raw("   "));
     }
@@ -610,8 +610,7 @@ fn draw_done(buf: &mut Buffer, app: &App, area: Rect) {
 
 /// When the queue is empty. Returns the rows it used.
 fn draw_empty(buf: &mut Buffer, app: &App, area: Rect) -> u16 {
-    let checking = app.checking();
-    let lines = if app.machines.is_empty() || (checking > 0 && app.checked_at().is_none()) {
+    let lines = if !app.sure() {
         vec![
             Line::styled(format!("{}  checking your machines", SPIN[app.frame() % SPIN.len()]), bold(st(TEXT))),
             Line::default(),

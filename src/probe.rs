@@ -14,14 +14,17 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 pub const SCRIPT: &str = include_str!("probe.sh");
 
 /// How long one machine's whole check may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
-/// How long a look at the details may take.
-const LOOK_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a look at the details may take: a full disk takes a while to add up.
+const LOOK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long until the script's first line. Longer means a connection that
+/// went quiet, not a slow check.
+const FIRST_LINE: Duration = Duration::from_secs(25);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -128,16 +131,31 @@ pub fn runtime_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Private directory for control sockets: $XDG_RUNTIME_DIR/rounds, or
-/// /tmp/rounds-<uid>. Refuses a directory that is a symlink, not ours, or
-/// open to anyone else.
+/// The longest folder name a control socket fits in. A socket's whole path
+/// can be 103 bytes (on macOS; Linux allows four more), and ssh needs a slash,
+/// 40 characters for `%C` and 17 more while it creates it.
+#[cfg(unix)]
+const SOCKET_DIR_MAX: usize = 103 - 1 - 40 - 17;
+
+/// $XDG_RUNTIME_DIR/rounds, or rounds-<uid> in the temp folder, or in /tmp
+/// when those are too long for a socket: macOS's own temp folder is.
+#[cfg(unix)]
+fn socket_dir(xdg: Option<PathBuf>, temp: PathBuf, uid: u32) -> PathBuf {
+    let own = format!("rounds-{uid}");
+    [xdg.map(|d| d.join("rounds")), Some(temp.join(&own))]
+        .into_iter()
+        .flatten()
+        .find(|d| d.as_os_str().len() <= SOCKET_DIR_MAX)
+        .unwrap_or_else(|| Path::new("/tmp").join(own))
+}
+
+/// Private directory for control sockets. Refuses a directory that is a
+/// symlink, not ours, or open to anyone else.
 #[cfg(unix)]
 pub fn runtime_dir() -> Result<PathBuf> {
     let uid = unsafe { libc::getuid() };
-    let dir = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
-        Some(base) if base.is_dir() => base.join("rounds"),
-        _ => std::env::temp_dir().join(format!("rounds-{uid}")),
-    };
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir());
+    let dir = socket_dir(xdg, std::env::temp_dir(), uid);
     match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -154,7 +172,8 @@ pub fn runtime_dir() -> Result<PathBuf> {
 }
 
 /// Options that share one login per machine through the socket directory.
-fn shared(sock: &Path) -> Vec<String> {
+/// `keep` leaves the login open for the next check.
+fn shared(sock: &Path, keep: bool) -> Vec<String> {
     if !SHARED {
         return Vec::new();
     }
@@ -164,13 +183,19 @@ fn shared(sock: &Path) -> Vec<String> {
         "-o".into(),
         format!("ControlPath={}/%C", sock.display()),
         "-o".into(),
-        "ControlPersist=15m".into(),
+        if keep { "ControlPersist=15m".into() } else { "ControlPersist=no".into() },
     ]
 }
 
-fn background(dest: &str, sock: &Path) -> tokio::process::Command {
+/// What a host's config sets up for your own shell stays out of rounds'
+/// commands. ssh refuses a command next to a RemoteCommand (tmux, say), and a
+/// check must never take the local port you forward.
+const COMMAND_ONLY: [&str; 6] =
+    ["-o", "RemoteCommand=none", "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no"];
+
+fn background(dest: &str, sock: &Path, keep: bool) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("ssh");
-    cmd.args(crate::hosts::base_args()).args(shared(sock)).args([
+    cmd.args(crate::hosts::base_args()).args(shared(sock, keep)).args(COMMAND_ONLY).args([
         "-o",
         "BatchMode=yes",
         "-o",
@@ -190,9 +215,33 @@ fn quiet(cmd: &mut tokio::process::Command) {
     let _ = cmd;
 }
 
-/// Run `script` with `sh -s` on the target, fed on stdin. Returns stdout, or
-/// why it couldn't run.
-async fn run_script(target: &Target, sock: &Path, script: &str, timeout: Duration) -> Result<String, Failure> {
+/// How a script ended.
+enum Ended {
+    /// By itself, or with its connection.
+    Done(Option<i32>),
+    /// Still running when its time was up.
+    Late,
+    /// It never said anything.
+    Silent,
+}
+
+/// Read until the end. Whatever arrived before a timeout stays in `buf`.
+async fn drain(from: Option<impl AsyncRead + Unpin>, buf: &mut Vec<u8>) {
+    let Some(mut from) = from else { return };
+    while from.read_buf(buf).await.is_ok_and(|n| n > 0) {}
+}
+
+/// Run `script` with `sh -s` on the target, fed on stdin. Its first line of
+/// output has to come at once, so a dead connection is noticed early. Returns
+/// stdout, stderr and how it ended.
+async fn run_once(
+    target: &Target,
+    sock: &Path,
+    keep: bool,
+    script: &str,
+    limit: Duration,
+    first_line: Duration,
+) -> Result<(String, String, Ended), Failure> {
     let mut cmd = match target {
         Target::Local => {
             let mut c = tokio::process::Command::new("sh");
@@ -200,7 +249,7 @@ async fn run_script(target: &Target, sock: &Path, script: &str, timeout: Duratio
             c
         }
         Target::Ssh(dest) => {
-            let mut c = background(dest, sock);
+            let mut c = background(dest, sock, keep);
             c.args(["sh", "-s"]);
             c
         }
@@ -216,39 +265,101 @@ async fn run_script(target: &Target, sock: &Path, script: &str, timeout: Duratio
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(script.as_bytes()).await;
     }
-    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Err(_) => {
-            return Err(Failure::new(
-                "Didn't answer in time",
-                &format!(
-                    "The check took longer than {} seconds, so rounds gave up. Press r to try again.",
-                    timeout.as_secs()
-                ),
-            ));
-        }
-        Ok(Err(e)) => return Err(Failure::new("Couldn't check it", &e.to_string())),
-        Ok(Ok(out)) => out,
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (mut stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let ended = {
+        let errors = drain(stderr, &mut err);
+        tokio::pin!(errors);
+        let work = async {
+            if let Some(s) = &mut stdout {
+                let first = tokio::time::timeout(first_line, s.read_buf(&mut out)).await;
+                if first.is_err() {
+                    return Ended::Silent;
+                }
+            }
+            drain(stdout.as_mut(), &mut out).await;
+            Ended::Done(None)
+        };
+        let ended = tokio::time::timeout(limit, async {
+            tokio::pin!(work);
+            // Both at once: ssh can wait on either pipe. An answer that never
+            // comes ends it whatever the errors do.
+            tokio::select! {
+                ended = &mut work => {
+                    if matches!(ended, Ended::Done(_)) {
+                        errors.await;
+                    }
+                    ended
+                }
+                () = &mut errors => work.await,
+            }
+        })
+        .await;
+        ended.unwrap_or(Ended::Late)
     };
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    // ssh's own failures exit 255 and print nothing on stdout.
-    if matches!(target, Target::Ssh(_)) && out.status.code() == Some(255) && stdout.trim().is_empty() {
-        return Err(explain_ssh_error(&String::from_utf8_lossy(&out.stderr)));
-    }
-    Ok(stdout)
+    let ended = match ended {
+        Ended::Done(_) => Ended::Done(child.wait().await.ok().and_then(|s| s.code())),
+        other => other,
+    };
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    Ok((text(&out), text(&err), ended))
 }
 
-/// The full read-only check.
-pub async fn probe(target: &Target, sock: &Path) -> Result<String, Failure> {
-    run_script(target, sock, SCRIPT, PROBE_TIMEOUT).await
+/// `run_once`, and once more on a new connection if the shared one is dead:
+/// a computer that slept or changed networks leaves those behind.
+async fn run_script(
+    target: &Target,
+    sock: &Path,
+    keep: bool,
+    script: &str,
+    limit: Duration,
+) -> Result<(String, Ended), Failure> {
+    let mut ran = run_once(target, sock, keep, script, limit, FIRST_LINE).await?;
+    if let Target::Ssh(dest) = target
+        && matches!(ran.2, Ended::Silent)
+        && stop_sharing(dest, sock).await
+    {
+        ran = run_once(target, sock, keep, script, limit, FIRST_LINE).await?;
+    }
+    let (out, err, ended) = ran;
+    match ended {
+        Ended::Silent => Err(Failure::new(
+            "Didn't answer in time",
+            "The machine didn't say anything for a while, so rounds gave up. Press r to try again.",
+        )),
+        // ssh's own failures exit 255 and print nothing on stdout.
+        Ended::Done(Some(255)) if matches!(target, Target::Ssh(_)) && out.trim().is_empty() => {
+            Err(explain_ssh_error(&err))
+        }
+        ended => Ok((out, ended)),
+    }
+}
+
+/// The full read-only check. A check that ran out of time returns what it had
+/// so far. `keep` leaves the login open for the next one.
+pub async fn probe(target: &Target, sock: &Path, keep: bool) -> Result<String, Failure> {
+    run_script(target, sock, keep, SCRIPT, PROBE_TIMEOUT).await.map(|(out, _)| out)
 }
 
 /// One read-only command for the details view. Its errors are shown too.
 pub async fn look(target: &Target, sock: &Path, command: &str) -> Result<String, String> {
-    let script =
-        format!("export LC_ALL=C PATH=\"$PATH:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin\"\n{command} 2>&1\n");
-    match run_script(target, sock, &script, LOOK_TIMEOUT).await {
-        Ok(out) if out.trim().is_empty() => Ok("(nothing to show)".into()),
-        Ok(out) => Ok(out),
+    look_for(target, sock, command, LOOK_TIMEOUT).await
+}
+
+async fn look_for(target: &Target, sock: &Path, command: &str, limit: Duration) -> Result<String, String> {
+    const START: &str = "@@look\n";
+    let script = format!(
+        "export LC_ALL=C PATH=\"$PATH:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin\"\necho @@look\n{command} 2>&1\n"
+    );
+    match run_script(target, sock, true, &script, limit).await {
+        Ok((out, ended)) => {
+            // Anything before it is the login shell's own talk.
+            let mut out = out.split_once(START).map_or(out.as_str(), |(_, o)| o).trim_end().to_string();
+            if matches!(ended, Ended::Late) {
+                out.push_str(&format!("\n(stopped after {} seconds)", limit.as_secs()));
+            }
+            Ok(if out.trim().is_empty() { "(nothing to show)".into() } else { out })
+        }
         Err(f) => Err(format!("{}. {}", f.title, f.explain)),
     }
 }
@@ -287,9 +398,9 @@ pub fn interactive(target: &Target, sock: &Path, command: Option<&str>) -> std::
         }
         (Target::Ssh(dest), cmd) => {
             let mut c = std::process::Command::new("ssh");
-            c.args(crate::hosts::base_args()).args(shared(sock));
+            c.args(crate::hosts::base_args()).args(shared(sock, true));
             if let Some(cmd) = cmd {
-                c.args(["-t", "--", dest, cmd]);
+                c.args(COMMAND_ONLY).args(["-t", "--", dest, cmd]);
             } else {
                 c.args(["--", dest]);
             }
@@ -298,20 +409,38 @@ pub fn interactive(target: &Target, sock: &Path, command: Option<&str>) -> std::
     }
 }
 
-/// Close a machine's shared login, if one is open. Best effort.
-pub fn close(dest: &str, sock: &Path) {
-    if !SHARED {
-        return;
-    }
-    let _ = std::process::Command::new("ssh")
-        .args(crate::hosts::base_args())
+/// Say something to the ssh that holds a machine's shared login.
+fn control(dest: &str, sock: &Path, what: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("ssh");
+    cmd.args(crate::hosts::base_args())
         .arg("-o")
         .arg(format!("ControlPath={}/%C", sock.display()))
-        .args(["-o", "BatchMode=yes", "-O", "exit", "--", dest])
+        .args(["-o", "BatchMode=yes", "-O", what, "--", dest])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .stderr(Stdio::null());
+    cmd
+}
+
+/// Close a machine's shared login, if one is open. Best effort.
+pub fn close(dest: &str, sock: &Path) {
+    if SHARED {
+        let _ = control(dest, sock, "exit").status();
+    }
+}
+
+/// Give back the local ports your shell forwarded: its login stays open for
+/// the checks, and would hold on to them. Best effort.
+pub fn release_forwards(dest: &str, sock: &Path) {
+    if SHARED {
+        let _ = control(dest, sock, "cancel").status();
+    }
+}
+
+/// Take no more work on a machine's shared login; what runs on it can finish.
+/// Returns whether there was one.
+async fn stop_sharing(dest: &str, sock: &Path) -> bool {
+    SHARED && tokio::process::Command::from(control(dest, sock, "stop")).status().await.is_ok_and(|s| s.success())
 }
 
 #[cfg(test)]
@@ -355,7 +484,7 @@ mod tests {
     #[tokio::test]
     async fn probes_this_computer() {
         let dir = tempfile::tempdir().unwrap();
-        let out = probe(&Target::Local, dir.path()).await.unwrap();
+        let out = probe(&Target::Local, dir.path(), true).await.unwrap();
         let r = Report::parse(&out);
         assert!(r.complete, "{out}");
         let sys = r.system();
@@ -370,8 +499,61 @@ mod tests {
     #[tokio::test]
     async fn looks_report_errors_as_text() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(look(&Target::Local, dir.path(), "echo hi").await.unwrap(), "hi\n");
+        assert_eq!(look(&Target::Local, dir.path(), "echo hi").await.unwrap(), "hi");
         assert_eq!(look(&Target::Local, dir.path(), "true").await.unwrap(), "(nothing to show)");
         assert!(look(&Target::Local, dir.path(), "ls /nope-rounds").await.unwrap().contains("nope-rounds"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_slow_look_shows_what_it_had() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = look_for(&Target::Local, dir.path(), "echo first; sleep 20", Duration::from_secs(1)).await.unwrap();
+        assert_eq!(out, "first\n(stopped after 1 seconds)");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn silence_is_noticed_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |script: &'static str| {
+            let dir = dir.path().to_path_buf();
+            async move {
+                let (limit, first) = (Duration::from_secs(10), Duration::from_millis(500));
+                run_once(&Target::Local, &dir, true, script, limit, first).await.unwrap()
+            }
+        };
+        assert!(matches!(run("sleep 20").await.2, Ended::Silent));
+        let (out, err, ended) = run("echo out; echo err >&2; sleep 1; echo more; exit 3").await;
+        assert_eq!((out.as_str(), err.as_str()), ("out\nmore\n", "err\n"));
+        assert!(matches!(ended, Ended::Done(Some(3))));
+        assert!(matches!(run("exit 0").await.2, Ended::Done(Some(0))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sockets_go_where_they_fit() {
+        let dir = |xdg: Option<&str>, temp: &str| socket_dir(xdg.map(PathBuf::from), temp.into(), 501);
+        assert_eq!(dir(Some("/run/user/501"), "/tmp"), Path::new("/run/user/501/rounds"));
+        assert_eq!(dir(None, "/tmp"), Path::new("/tmp/rounds-501"));
+        // macOS: ssh can't make a socket in here.
+        let mac = "/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/";
+        assert_eq!(dir(None, mac), Path::new("/tmp/rounds-501"));
+        assert_eq!(dir(Some(mac), mac), Path::new("/tmp/rounds-501"));
+    }
+
+    #[test]
+    fn commands_leave_your_config_extras_out() {
+        let args = |c: &std::process::Command| -> Vec<String> {
+            c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        let target = Target::Ssh("pi".into());
+        let fix = args(&interactive(&target, Path::new("/s"), Some("uptime")));
+        assert!(fix.contains(&"RemoteCommand=none".into()) && fix.contains(&"ClearAllForwardings=yes".into()));
+        // Your own shell keeps them.
+        let shell = args(&interactive(&target, Path::new("/s"), None));
+        assert!(!shell.iter().any(|a| a.starts_with("RemoteCommand") || a.starts_with("ClearAll")));
+        let check = args(background("pi", Path::new("/s"), true).as_std());
+        assert!(check.contains(&"RemoteCommand=none".into()) && check.ends_with(&["--".into(), "pi".into()]));
     }
 }

@@ -1,5 +1,5 @@
 # shellcheck shell=sh disable=SC2086
-# ($su, $engine and $to hold a command with its options, split on purpose.)
+# ($su, $engine, $to and the file lists are split into words on purpose.)
 #
 # rounds probe. It only reads: nothing on the machine is changed.
 #
@@ -16,15 +16,21 @@ export PATH
 export HOMEBREW_NO_AUTO_UPDATE=1
 have() { command -v "$1" >/dev/null 2>&1; }
 os=$(uname -s)
+# newest <%Y or %Z> <file>...: when the newest of them last changed, as Unix
+# time. %Z is when it was written here, for files that keep the server's date.
+newest() { fmt=$1; shift; stat -c "$fmt" "$@" 2>/dev/null | sort -n | tail -1; }
 
 echo "@@os"
 echo "kernel=$os"
 echo "release=$(uname -r)"
 echo "host=$(uname -n)"
 echo "now=$(date +%s)"
-for c in apt-get dnf pacman apk brew journalctl systemctl docker podman certbot openssl; do
+echo "uid=$(id -u)"
+for c in sudo doas apt-get dnf pacman apk brew journalctl docker podman certbot openssl; do
     have "$c" && echo "has=$c"
 done
+# systemctl can be there without systemd running (in most containers).
+have systemctl && [ -d /run/systemd/system ] && echo "has=systemctl"
 if [ "$os" = Darwin ]; then
     echo "id=macos"
     echo "pretty=macOS $(sw_vers -productVersion 2>/dev/null)"
@@ -38,24 +44,45 @@ fi
 
 echo "@@disk"
 df -P -k -l 2>/dev/null | sed 1d
+# Read-only ones (a mounted disk image, an install disc) are full by nature.
+echo "@@readonly"
+if [ -r /proc/mounts ]; then
+    awk '$4 ~ /^ro(,|$)/ && $2 !~ /^\/(sys|proc|run)(\/|$)/ { print $2 }' /proc/mounts | sed 's/\\040/ /g'
+else
+    mount 2>/dev/null | sed -n 's/^.* on \(\/.*\) (.*read-only.*$/\1/p'
+fi
 
 echo "@@updates"
+# fetched: when the package lists were last refreshed. nolist: there are none,
+# so no news about updates isn't good news.
 if have apt-get; then
-    stamp=/var/lib/apt/periodic/update-success-stamp
-    [ -e "$stamp" ] || stamp=/var/lib/apt/lists
-    echo "fetched|apt|$(stat -c %Y "$stamp" 2>/dev/null)"
+    # apt touches the folder itself only when a list changed, partial/ always.
+    echo "fetched|apt|$(newest %Y /var/lib/apt/periodic/update-success-stamp /var/lib/apt/lists /var/lib/apt/lists/partial)"
+    find /var/lib/apt/lists -name '*_*' 2>/dev/null | grep -q . || echo "nolist|apt"
     apt-get -s -o Debug::NoLocking=1 --with-new-pkgs upgrade 2>/dev/null |
         sed -n 's/^Inst \([^ ]*\) .*(\([^)]*\)).*/pkg|apt|\1|\2/p'
 elif have dnf; then
-    dnf -q -C check-update 2>/dev/null | awk 'NF == 3 && $1 ~ /\./ { print "pkg|dnf|" $1 "|" $3 }'
-    dnf -q -C updateinfo list --security 2>/dev/null | awk 'NF >= 3 { print "sec|dnf|" $3 }'
+    # 100 means updates are waiting, 0 none, 1 that it couldn't tell.
+    found=$(dnf -q -C check-update 2>/dev/null)
+    [ $? -eq 1 ] && echo "nolist|dnf"
+    echo "fetched|dnf|$(newest %Z /var/cache/dnf/*/repodata/repomd.xml /var/cache/libdnf5/*/repodata/repomd.xml)"
+    printf '%s\n' "$found" | awk '/^Obsoleting/ { exit } NF == 3 && $1 ~ /\./ { print "pkg|dnf|" $1 "|" $3 }'
+    # Which column holds the package depends on the version of dnf.
+    dnf -q -C updateinfo list --security 2>/dev/null | awk '{
+        for (i = 1; i <= NF; i++)
+            if ($i ~ /\.(x86_64|aarch64|noarch|i686|armv7hl|ppc64le|s390x|riscv64)$/ && !seen[$i]++) print "sec|dnf|" $i
+    }'
 elif have pacman; then
     if have checkupdates; then
         checkupdates 2>/dev/null | awk '{ print "pkg|pacman|" $1 "|" $4 }'
     else
-        pacman -Qu 2>/dev/null | awk '{ print "pkg|pacman|" $1 "|" $4 }'
+        lists=$(newest %Z /var/lib/pacman/sync/*.db)
+        if [ -n "$lists" ]; then echo "fetched|pacman|$lists"; else echo "nolist|pacman"; fi
+        pacman -Qu 2>/dev/null | awk '!/\[ignored\]/ { print "pkg|pacman|" $1 "|" $4 }'
     fi
 elif have apk; then
+    # It complains about each list that isn't there.
+    apk -u list 2>&1 >/dev/null | grep -q 'No such file' && echo "nolist|apk"
     apk -u list 2>/dev/null | awk '{ print "pkg|apk|" $1 "|" }'
 fi
 if [ "$os" = Darwin ]; then
@@ -78,10 +105,27 @@ elif have needs-restarting; then
         echo "needed=yes"
         echo "why=core libraries or the kernel were updated"
     fi
-elif [ "$os" = Linux ] && [ -n "$(ls /lib/modules 2>/dev/null)" ] &&
-    [ ! -d "/lib/modules/$(uname -r)" ] && [ ! -d "/usr/lib/modules/$(uname -r)" ]; then
-    echo "needed=yes"
-    echo "why=the running kernel $(uname -r) was replaced by an update"
+elif [ "$os" = Linux ] && [ -n "$(ls /lib/modules 2>/dev/null)" ]; then
+    run=$(uname -r)
+    # The newest kernel installed of the kind that's running: a Raspberry Pi
+    # has one for each model. 6.1.0-28-cloud-amd64 is a cloud-amd64.
+    kind() { printf '%s\n' "$1" | sed 's/^[0-9][^-]*-\([0-9][0-9]*-\)*//'; }
+    this=$(kind "$run")
+    if have rpm; then
+        new=$(rpm -q --last kernel-core 2>/dev/null | sed -n '1s/^kernel-core-\([^ ]*\) .*/\1/p')
+    else
+        new=$(for k in /boot/vmlinuz-*; do
+            v=${k#/boot/vmlinuz-}
+            [ "$(kind "$v")" = "$this" ] && [ -d "/lib/modules/$v" ] && echo "$v"
+        done | sort -V 2>/dev/null | tail -1)
+    fi
+    if [ ! -d "/lib/modules/$run" ] && [ ! -d "/usr/lib/modules/$run" ]; then
+        echo "needed=yes"
+        echo "why=the running kernel $run was replaced by an update"
+    elif [ -n "$new" ] && [ "$new" != "$run" ] && [ -d "/lib/modules/$new" ]; then
+        echo "needed=yes"
+        echo "why=kernel $new is installed, $run is running"
+    fi
 fi
 
 echo "@@services"
@@ -106,6 +150,8 @@ if have docker; then
         else
             echo "access=denied"
         fi
+    else
+        echo "access=stopped"
     fi
 elif have podman; then
     engine=podman
@@ -116,25 +162,32 @@ if [ -n "$engine" ]; then
 fi
 
 echo "@@certs"
+# cert <where> <what openssl says>: its end, its subject and its start.
+cert() {
+    end=$(printf '%s\n' "$2" | sed -n 's/^notAfter=//p')
+    [ -n "$end" ] || return 0
+    sub=$(printf '%s\n' "$2" | sed -n 's/^subject=[[:space:]]*//p')
+    echo "cert|$1|$end|$sub|$(printf '%s\n' "$2" | sed -n 's/^notBefore=//p')"
+}
 if have openssl; then
     su=""
-    if [ -d /etc/letsencrypt/live ] && [ ! -r /etc/letsencrypt/live ] && sudo -n true 2>/dev/null; then
-        su="sudo -n"
+    if [ -d /etc/letsencrypt/live ] && [ ! -r /etc/letsencrypt/live ]; then
+        if sudo -n true 2>/dev/null; then su="sudo -n"; else echo "access=denied"; fi
     fi
     {
         $su sh -c 'ls -1d /etc/letsencrypt/live/*/cert.pem' 2>/dev/null
         $su sh -c 'ls -1d /var/lib/caddy/.local/share/caddy/certificates/*/*/*.crt' 2>/dev/null
         ls -1d "$HOME"/.local/share/caddy/certificates/*/*/*.crt 2>/dev/null
-        grep -rhsE '^[[:space:]]*(ssl_certificate|SSLCertificateFile)[[:space:]]' \
+        # -R follows links, as sites-enabled is made of them. What's only in
+        # sites-available isn't served.
+        grep -RHsE '^[[:space:]]*(ssl_certificate|SSLCertificateFile)[[:space:]]' \
             /etc/nginx /etc/apache2 /etc/httpd /usr/local/etc/nginx /opt/homebrew/etc/nginx 2>/dev/null |
-            awk '{ gsub(/[;"]/, "", $2); print $2 }'
+            grep -v '^[^:]*-available/' | sed 's/^[^:]*://' | awk '{ gsub(/[;"]/, "", $2); print $2 }'
     } | sort -u | head -50 | while IFS= read -r f; do
         case "$f" in /*) ;; *) continue ;; esac
         case "$f" in *'$'*) continue ;; esac
-        end=$($su openssl x509 -noout -enddate -in "$f" 2>/dev/null | sed 's/^notAfter=//')
-        [ -n "$end" ] || continue
-        sub=$($su openssl x509 -noout -subject -in "$f" 2>/dev/null | sed 's/^subject=[[:space:]]*//')
-        echo "cert|$f|$end|$sub"
+        info=$($su openssl x509 -noout -startdate -enddate -subject -in "$f" 2>/dev/null)
+        cert "$f" "$info"
     done
     # What this machine serves on 443, which may come from somewhere else.
     listening=""
@@ -145,12 +198,10 @@ if have openssl; then
     fi
     to=""
     have timeout && to="timeout 5"
-    [ -n "$listening" ] && served=$($to openssl s_client -connect 127.0.0.1:443 -servername "$(uname -n)" </dev/null 2>/dev/null |
-        openssl x509 -noout -enddate -subject 2>/dev/null)
-    if [ -n "$listening" ] && [ -n "$served" ]; then
-        end=$(printf '%s\n' "$served" | sed -n 's/^notAfter=//p')
-        sub=$(printf '%s\n' "$served" | sed -n 's/^subject=[[:space:]]*//p')
-        echo "cert|port 443|$end|$sub"
+    if [ -n "$listening" ]; then
+        served=$($to openssl s_client -connect 127.0.0.1:443 -servername "$(uname -n)" </dev/null 2>/dev/null |
+            openssl x509 -noout -startdate -enddate -subject 2>/dev/null)
+        cert "port 443" "$served"
     fi
 fi
 
