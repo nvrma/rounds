@@ -73,18 +73,13 @@ async fn check_once() -> anyhow::Result<i32> {
                 return None;
             }
             let _permit = sem.acquire().await;
-            Some(probe::probe(&target, &sock).await)
+            Some(probe::probe(&target, &sock, false).await)
         }
     }))
     .await;
     for (m, r) in ms.iter_mut().zip(results) {
         if let Some(r) = r {
             app::apply(m, r, app::now());
-        }
-    }
-    for m in &ms {
-        if let Some(d) = m.dest() {
-            probe::close(d, &sock);
         }
     }
     let ignored = ignore::Ignored::load();
@@ -227,6 +222,7 @@ async fn main() -> anyhow::Result<()> {
     app::mouse_on();
     let result = app::run(&mut terminal, setup || onboarding::should_show()).await;
     app::mouse_off();
-    ratatui::restore();
+    // Says nothing if it fails: the window may be gone.
+    let _ = ratatui::try_restore();
     result
 }

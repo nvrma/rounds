@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.1
+
+- **macOS: machines can be checked again.** macOS's temp folder has a name too long for ssh's shared login, so every machine there said *Couldn't check it*. rounds now puts it somewhere that fits.
+- **It keeps working after your computer sleeps or changes networks.** The shared login was dead but still used, so machines said *Didn't answer in time* until you quit. rounds notices and logs in again by itself.
+- **No more false all-clear on updates.** A Fedora, Alma, Arch or Alpine machine that had never fetched its package lists looked up to date. Now it says *No package lists yet*, with the fix. On Debian, *Package lists are out of date* goes away once you've refreshed them, even if nothing was new.
+- **One stuck command doesn't lose the whole check.** If Docker hangs, say, you still get everything rounds saw before it, and where it stopped.
+- **Fixes run where there's no sudo.** Logged in as root (Proxmox, Alpine, a small Debian), they run without it, and `doas` is used where that's what the machine has.
+- Checks leave alone what your ssh config sets up for your own shell. Machines with a `RemoteCommand` can be checked, and rounds no longer holds the ports in your `LocalForward` lines.
+- `Host web # the big one` in your ssh config is one machine, not five.
+- `Ctrl+C` at a password prompt or in a fix cancels that, not rounds.
+- `rounds --check` from cron doesn't log out a rounds you have open, and closing the window closes the logins rounds shares.
+- Reboots: rounds now sees a newer kernel waiting on Debian, Raspberry Pi OS, Proxmox and Fedora without extra packages.
+- Disks: a full `/boot` is reported however small it is, mounted disk images and install discs aren't, and the details of a big, full disk show up instead of timing out.
+- Certificates: only nginx and Apache sites that are switched on count, and ones that only live for hours or days (Caddy's own, Let's Encrypt's short ones) get time to renew.
+- The header says *nothing needs you* only once every machine has been checked.
+
 ## 0.4.0
 
 - **Windows.** rounds runs on Windows 10 and 11, on x86_64 and ARM64, best in Windows Terminal, and checks your Linux and macOS machines over the OpenSSH client that comes with Windows. Install it from PowerShell:

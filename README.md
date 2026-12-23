@@ -99,7 +99,7 @@ rounds needs the OpenSSH client (`ssh`), which almost every Linux and macOS syst
 |---|---|---|
 | **Disk** | a filesystem at 88% or more (95% is urgent) | clear the package cache, trim system logs and remove unused container images, on `/` and `/var` |
 | **OS updates** | security updates waiting (other updates are listed as good to know); apt lists not refreshed in a week | `apt`, `dnf`, `pacman`, `apk`, `softwareupdate` or `brew upgrade` |
-| **Reboot** | the machine is waiting for a reboot after an update (Debian/Ubuntu, Fedora/RHEL, or a replaced kernel) | `sudo reboot`, with a warning first |
+| **Reboot** | the machine is waiting for a reboot after an update (Debian/Ubuntu, Fedora/RHEL, or a newer kernel than the one running) | `sudo reboot`, with a warning first |
 | **Services** | failed or restarting `systemd` units, Homebrew services in error | restart the unit |
 | **Containers** | Docker or Podman containers that are unhealthy, stuck restarting or stopped with an error | restart the container; `Enter` shows its last logs |
 | **Certificates** | TLS certificates from Let's Encrypt, Caddy, nginx, Apache or the one served on port 443 that expire within 21 days (7 is urgent) | `certbot renew` or a Caddy reload |
@@ -127,7 +127,7 @@ rounds works on Linux (Debian, Ubuntu, Fedora, RHEL, Arch, Alpine and their rela
 
 **Mouse:** click a machine in the strip at the top to see only its problems (click it again for its card), click a problem to open it, click it again (or double-click) for its details, scroll a list or a card, and click any key hint to press it. A click outside a card closes it. Set `ROUNDS_NO_MOUSE=1` to leave the mouse to your terminal, for example to select text.
 
-Fixes and shells run right in your terminal, so `sudo` can ask for your password and you see everything the command prints. When it's done, rounds checks that machine again.
+Fixes and shells run right in your terminal, so `sudo` can ask for your password and you see everything the command prints. Where you log in as root, or the machine has `doas` instead, the fix is written for that. When it's done, rounds checks that machine again.
 
 ## Getting started
 
@@ -165,7 +165,7 @@ checks every machine once, prints what needs you, and exits `0` when nothing doe
 - **Your OpenSSH does the connecting**, so host keys are checked against `~/.ssh/known_hosts` and keys, `ssh-agent`, `ProxyJump` and `Match` work as they do in plain `ssh`. Checks run in `BatchMode`, so they can never prompt you or accept a new host key.
 - **Passwords never touch rounds.** You type them into ssh's or sudo's own prompt.
 - **`sudo` only when it needs no password, and only to read.** A few checks use `sudo -n` when the plain command isn't allowed: `docker ps`, reading certificates under `/etc/letsencrypt`, and `du` for the details view. If `sudo` would ask for a password, it's skipped.
-- **Private connection sharing.** Logins are shared through OpenSSH control sockets in a private folder (`$XDG_RUNTIME_DIR/rounds`, mode `0700`, ownership checked), and closed when you quit. Windows' OpenSSH has no control sockets, so there each check logs in on its own, still in `BatchMode`.
+- **Private connection sharing.** Logins are shared through OpenSSH control sockets in a private folder (`$XDG_RUNTIME_DIR/rounds`, or `rounds-<uid>` in the temp folder; mode `0700`, ownership checked), and closed when you quit. Windows' OpenSSH has no control sockets, so there each check logs in on its own, still in `BatchMode`.
 - **Tailscale is only read.** rounds runs `tailscale status --json` and nothing else.
 
 ## Updating

@@ -196,9 +196,9 @@ fn open_on(m: &Machine, ignored: &Ignored) -> Vec<(String, String)> {
 
 /// What went away between two looks at a machine. Only a finished check
 /// counts: a machine that couldn't be checked hides its problems, it doesn't
-/// solve them.
+/// solve them. Nor does a check that stopped part way.
 pub fn gone(before: &[(String, String)], after: &Machine, ignored: &Ignored) -> Vec<(String, String)> {
-    if after.state != State::Checked {
+    if after.state != State::Checked || !after.report.as_ref().is_some_and(|r| r.complete) {
         return Vec::new();
     }
     let now: HashSet<String> = open_on(after, ignored).into_iter().map(|(k, _)| k).collect();
@@ -282,6 +282,13 @@ impl App {
     /// The last time every machine was checked, as Unix time.
     pub fn checked_at(&self) -> Option<i64> {
         self.machines.iter().filter_map(|m| m.checked_at).min()
+    }
+
+    /// Every machine on screen has been checked at least once, so an empty
+    /// queue means that nothing needs you.
+    pub fn sure(&self) -> bool {
+        let mut shown = self.machines.iter().enumerate().filter(|(i, _)| self.only().is_none_or(|o| o == *i));
+        !self.machines.is_empty() && shown.all(|(_, m)| m.checked_at.is_some())
     }
 
     /// How long until the next round starts by itself.
@@ -398,7 +405,7 @@ impl App {
             (m.name.clone(), m.target.clone(), self.sock.clone(), self.tx.clone(), self.sem.clone());
         tokio::spawn(async move {
             let _permit = sem.acquire().await;
-            let result = probe::probe(&target, &sock).await;
+            let result = probe::probe(&target, &sock, true).await;
             let _ = tx.send(Msg::Probed { name, result });
         });
     }
@@ -1082,11 +1089,18 @@ pub async fn run(terminal: &mut DefaultTerminal, setup: bool) -> anyhow::Result<
     }
     app.machines = vec![machines::local()];
     app.start_round();
+    // Ctrl+C at a password prompt or in a fix is for that command. It shares
+    // this terminal, so without this it would end rounds too.
+    tokio::spawn(async { while tokio::signal::ctrl_c().await.is_ok() {} });
+    let stop = told_to_stop();
+    tokio::pin!(stop);
     // Fast enough for the spinners; drawing only sends what changed.
     let mut tick = tokio::time::interval(Duration::from_millis(150));
-    loop {
+    let result = loop {
         app.hits.borrow_mut().clear();
-        terminal.draw(|f| crate::ui::draw(f, &app))?;
+        if let Err(e) = terminal.draw(|f| crate::ui::draw(f, &app)) {
+            break Err(e.into());
+        }
         tokio::select! {
             Some(msg) = rx.recv() => {
                 app.handle(msg);
@@ -1096,6 +1110,7 @@ pub async fn run(terminal: &mut DefaultTerminal, setup: bool) -> anyhow::Result<
                 }
             }
             _ = tick.tick() => app.tick(),
+            _ = &mut stop => app.quit = true,
         }
         if let Some(run) = app.pending.take() {
             paused.store(true, Ordering::SeqCst);
@@ -1111,6 +1126,11 @@ pub async fn run(terminal: &mut DefaultTerminal, setup: bool) -> anyhow::Result<
                 Err(e) => app.say(format!("Couldn't hand over the terminal: {e}")),
             }
             if let Some(i) = app.find(&run.machine) {
+                if run.command.is_none()
+                    && let Some(d) = app.machines[i].dest()
+                {
+                    probe::release_forwards(d, &app.sock);
+                }
                 if run.relogin
                     && let Some(d) = app.machines[i].dest()
                 {
@@ -1120,15 +1140,32 @@ pub async fn run(terminal: &mut DefaultTerminal, setup: bool) -> anyhow::Result<
             }
         }
         if app.quit {
-            break;
+            break Ok(());
         }
-    }
+    };
     for m in &app.machines {
         if let Some(d) = m.dest() {
             probe::close(d, &app.sock);
         }
     }
-    Ok(())
+    result
+}
+
+/// Waits until the terminal window closes, or something asks rounds to end,
+/// so the logins it shares are closed then too.
+async fn told_to_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let (Ok(mut closed), Ok(mut end)) = (signal(SignalKind::hangup()), signal(SignalKind::terminate())) {
+            tokio::select! {
+                _ = closed.recv() => {}
+                _ = end.recv() => {}
+            }
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 #[cfg(test)]
@@ -1201,6 +1238,9 @@ pub(crate) mod tests {
         assert!(gone(&before, &failed, &ig).is_empty(), "an unreachable machine solves nothing");
         apply(&mut a, Ok("@@end\n".into()), 2);
         assert_eq!(gone(&before, &a, &ig), before);
+        // One that stopped part way may just not have got there.
+        apply(&mut a, Ok("@@os\nkernel=Linux\n".into()), 3);
+        assert!(gone(&before, &a, &ig).is_empty());
     }
 
     pub(crate) fn screen(app: &App, w: u16, h: u16) -> String {
@@ -1224,6 +1264,21 @@ pub(crate) mod tests {
         apply(&mut b, Ok("@@services\nsvc|failed|x.service|X\n@@reboot\nneeded=yes\n@@end\n".into()), 0);
         app.machines = vec![a, b];
         app
+    }
+
+    #[test]
+    fn nothing_needs_you_only_once_everything_is_checked() {
+        let mut app = test_app();
+        app.machines.truncate(1);
+        apply(&mut app.machines[0], Ok("@@os\nkernel=Linux\n@@end\n".into()), now());
+        assert!(screen(&app, 120, 30).contains("✓ nothing needs you"));
+        app.machines.push(machine("new"));
+        app.machines[1].state = State::Checking;
+        let s = screen(&app, 120, 30);
+        assert!(!s.to_lowercase().contains("nothing needs you"), "{s}");
+        // The one that has been checked can say so for itself.
+        app.machine_sel = 1;
+        assert!(screen(&app, 120, 30).contains("Nothing needs you on nas"));
     }
 
     pub(crate) fn click(app: &mut App, x: u16, y: u16) {

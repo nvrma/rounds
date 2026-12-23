@@ -4,6 +4,7 @@
 //! against real output from Linux and macOS.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
 /// How much a problem needs you. Ordered: `Critical` sorts last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -142,6 +143,8 @@ pub struct Report {
     sections: HashMap<String, Vec<String>>,
     /// The probe ran to the end.
     pub complete: bool,
+    /// The last section it started.
+    last: String,
 }
 
 impl Report {
@@ -156,6 +159,7 @@ impl Report {
                     current = None;
                 } else {
                     r.sections.entry(name.clone()).or_default();
+                    r.last.clone_from(&name);
                     current = Some(name);
                 }
                 continue;
@@ -193,6 +197,19 @@ impl Report {
         })
     }
 
+    /// What the probe was looking at when it stopped.
+    fn stopped_at(&self) -> Option<&'static str> {
+        Some(match self.last.as_str() {
+            "disk" | "readonly" => "the disks",
+            "updates" => "OS updates",
+            "reboot" => "whether it needs a reboot",
+            "services" => "the services",
+            "containers" => "the containers",
+            "certs" => "the certificates",
+            _ => return None,
+        })
+    }
+
     /// Commands found on the machine (`has=apt-get` lines).
     pub fn has(&self, cmd: &str) -> bool {
         self.lines("os").iter().any(|l| l.strip_prefix("has=") == Some(cmd))
@@ -209,6 +226,7 @@ impl Report {
             host: v.get("host").cloned().unwrap_or_default(),
             now: num("now"),
             boot: num("boot").filter(|b| *b > 0),
+            root: num("uid") == Some(0),
         }
     }
 }
@@ -222,6 +240,8 @@ pub struct System {
     pub host: String,
     pub now: Option<i64>,
     pub boot: Option<i64>,
+    /// rounds logs in as root there.
+    pub root: bool,
 }
 
 impl System {
@@ -260,14 +280,33 @@ pub fn problems(r: &Report, now: i64) -> Vec<Problem> {
     out.extend(services(r));
     out.extend(containers(r));
     out.extend(certificates(r, now));
+    for p in &mut out {
+        if let Some(f) = &mut p.fix {
+            f.command = runnable(&f.command, r, &sys);
+        }
+    }
     if !r.complete {
+        let at = r.stopped_at();
         out.push(
             Problem::new("probe", Severity::Warning, Check::Connection, "The check stopped part way")
-                .explain("The machine stopped answering before every check had run, so this list may be missing things. Press r to check again."),
+                .detail(at.map(|a| format!("while looking at {a}")).unwrap_or_default())
+                .explain("The machine stopped answering, or something on it took too long, so this list may be missing things. Press r to check again."),
         );
     }
     out.sort_by_key(|p| std::cmp::Reverse(p.severity));
     out
+}
+
+/// A fix as this machine can run it. Root needs no sudo, and often has none
+/// (Proxmox, Alpine, a small Debian). Without sudo there may be doas.
+fn runnable(cmd: &str, r: &Report, sys: &System) -> String {
+    let with = match (sys.root, r.has("sudo"), r.has("doas")) {
+        (true, ..) => "",
+        (false, false, true) => "doas ",
+        _ => return cmd.to_string(),
+    };
+    let own = |c: &str| c.strip_prefix("sudo ").map(|rest| format!("{with}{rest}")).unwrap_or_else(|| c.to_string());
+    cmd.split(" && ").map(own).collect::<Vec<_>>().join(" && ")
 }
 
 // ---------------------------------------------------------------- coverage
@@ -296,7 +335,11 @@ pub fn coverage(r: &Report) -> Vec<(Check, Covered, String)> {
             .map(|(_, n)| *n)
             .collect();
     let mac = r.system().is_mac();
+    let blind = r.rows("updates", "nolist").next().is_some();
     match (pm.is_empty(), mac) {
+        _ if blind => {
+            out.push((Check::Updates, Covered::Missing, format!("{} has no package lists yet", pm.join(", "))));
+        }
         (true, false) => out.push((Check::Updates, Covered::NotHere, "no package manager rounds knows".into())),
         (true, true) => out.push((Check::Updates, Covered::Yes, "Software Update".into())),
         (false, _) => {
@@ -322,11 +365,14 @@ pub fn coverage(r: &Report) -> Vec<(Check, Covered, String)> {
         (None, Some("denied")) => {
             (Check::Container, Covered::Missing, "Docker is here, but your account can't use it".into())
         }
+        (None, Some("stopped")) => (Check::Container, Covered::NotHere, "Docker isn't running".into()),
         _ => (Check::Container, Covered::NotHere, "no Docker or Podman".into()),
     });
     let certs = r.rows("certs", "cert").count();
     out.push(if !r.has("openssl") {
         (Check::Certificate, Covered::Missing, "openssl isn't installed, so certificates aren't read".into())
+    } else if r.values("certs").contains_key("access") {
+        (Check::Certificate, Covered::Missing, "Let's Encrypt is here, but reading its certificates takes root".into())
     } else if certs == 0 {
         (Check::Certificate, Covered::NotHere, "none found".into())
     } else {
@@ -367,21 +413,25 @@ const PSEUDO_FS: [&str; 14] = [
     "tmpfs", "devtmpfs", "overlay", "squashfs", "udev", "devfs", "efivarfs", "none", "shm", "nsfs", "proc", "sysfs",
     "cgroup", "cgroup2",
 ];
-const SKIP_MOUNTS: [&str; 7] = ["/snap/", "/run", "/sys", "/proc", "/dev", "/var/lib/docker/", "/private/var/vm"];
+/// These folders and everything in them.
+const SKIP_MOUNTS: [&str; 7] = ["/snap", "/run", "/sys", "/proc", "/dev", "/var/lib/docker", "/private/var/vm"];
 
-/// The disks worth watching: real file systems of 1 GiB or more. On macOS the
+/// The disks worth watching: real file systems of 1 GiB or more, and `/boot`,
+/// which is small and stops kernel updates when it's full. On macOS the
 /// sealed system volume is read-only, and the data volume is what fills up,
 /// so that one stands for `/`.
 pub fn mounts(r: &Report) -> Vec<Mount> {
     let all: Vec<Mount> = r.lines("disk").iter().filter_map(|l| parse_df(l)).collect();
+    let read_only = |m: &Mount| m.mount != "/" && r.lines("readonly").contains(&m.mount);
     let mac_data = all.iter().any(|m| m.mount == "/System/Volumes/Data");
     let mut out: Vec<Mount> = all
         .into_iter()
         .filter(|m| !PSEUDO_FS.contains(&m.fs.as_str()) && !m.fs.starts_with("map ") && !m.fs.starts_with("/dev/loop"))
-        .filter(|m| !SKIP_MOUNTS.iter().any(|p| m.mount == p.trim_end_matches('/') || m.mount.starts_with(p)))
+        .filter(|m| !SKIP_MOUNTS.iter().any(|p| Path::new(&m.mount).starts_with(p)))
+        .filter(|m| !read_only(m))
         .filter(|m| !(mac_data && m.mount == "/"))
         .filter(|m| m.mount == "/System/Volumes/Data" || !m.mount.starts_with("/System/Volumes/"))
-        .filter(|m| m.size_k >= 1024 * 1024)
+        .filter(|m| m.size_k >= 1024 * 1024 || m.mount == "/boot")
         .map(|mut m| {
             if m.mount == "/System/Volumes/Data" {
                 m.mount = "/".into();
@@ -460,11 +510,24 @@ fn disks(r: &Report) -> Vec<Problem> {
                 m.mount,
                 size(m.avail_k)
             ))
+            // On a big disk du is stopped in time to show what it has so far.
             .look(format!(
-                "{{ sudo -n du -xh -d 1 {mnt} 2>/dev/null || du -xh -d 1 {mnt} 2>/dev/null; }} | sort -rh | head -20",
+                "s=; t=; sudo -n true 2>/dev/null && s='sudo -n'; command -v timeout >/dev/null && t='timeout 50'; \
+                 $t $s du -xh -d 1 {mnt} 2>/dev/null | sort -rh | head -20",
                 mnt = shell_quote(&m.mount)
             ));
-        if !mac
+        if m.mount == "/boot" {
+            p.explain = format!(
+                "/boot holds the kernels, and it has {} left. When it's full, updates fail half way. Old kernels usually fill it up.",
+                size(m.avail_k)
+            );
+            if r.has("apt-get") {
+                p = p.fix(
+                    "sudo apt-get autoremove --purge",
+                    "Removes old kernels and other packages nothing needs any more. apt lists them and asks first.",
+                );
+            }
+        } else if !mac
             && (m.mount == "/" || m.mount == "/var")
             && let Some((cmd, said)) = cleanup(r)
         {
@@ -483,7 +546,12 @@ struct Manager {
     fix: &'static str,
     /// Its updates are mostly security fixes even when not marked.
     security_by_default: bool,
+    /// Gets fresh package lists, and what that does.
+    refresh: (&'static str, &'static str),
 }
+
+/// Only the lists: nothing is installed.
+const LISTS_ONLY: &str = "Downloads the latest package lists. Nothing is installed.";
 
 const MANAGERS: [Manager; 6] = [
     Manager {
@@ -491,17 +559,44 @@ const MANAGERS: [Manager; 6] = [
         label: "",
         fix: "sudo apt-get update && sudo apt-get -y --with-new-pkgs upgrade",
         security_by_default: false,
+        refresh: ("sudo apt-get update", LISTS_ONLY),
     },
-    Manager { name: "dnf", label: "", fix: "sudo dnf -y upgrade", security_by_default: false },
-    Manager { name: "pacman", label: "", fix: "sudo pacman -Syu --noconfirm", security_by_default: false },
-    Manager { name: "apk", label: "", fix: "sudo apk upgrade", security_by_default: false },
+    Manager {
+        name: "dnf",
+        label: "",
+        fix: "sudo dnf -y upgrade",
+        security_by_default: false,
+        refresh: ("sudo dnf makecache", LISTS_ONLY),
+    },
+    Manager {
+        name: "pacman",
+        label: "",
+        fix: "sudo pacman -Syu --noconfirm",
+        security_by_default: false,
+        // Fresh lists alone would break the next install on Arch.
+        refresh: ("sudo pacman -Syu", "Refreshes the package lists, then shows what it would update and asks first."),
+    },
+    Manager {
+        name: "apk",
+        label: "",
+        fix: "sudo apk upgrade --update-cache",
+        security_by_default: false,
+        refresh: ("sudo apk update", LISTS_ONLY),
+    },
     Manager {
         name: "softwareupdate",
         label: "macOS ",
         fix: "sudo softwareupdate --install --all",
         security_by_default: true,
+        refresh: ("softwareupdate --list", LISTS_ONLY),
     },
-    Manager { name: "brew", label: "Homebrew ", fix: "brew upgrade", security_by_default: false },
+    Manager {
+        name: "brew",
+        label: "Homebrew ",
+        fix: "brew upgrade",
+        security_by_default: false,
+        refresh: ("brew update", LISTS_ONLY),
+    },
 ];
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -520,15 +615,21 @@ fn updates(r: &Report, now: i64) -> Vec<Problem> {
             .collect();
         let age_days = fetched.get(m.name).map(|t| (now - t) / 86_400);
         if pkgs.is_empty() {
-            // apt only knows what its last `apt update` saw.
-            if let Some(d) = age_days.filter(|d| *d >= 7) {
-                out.push(
-                    Problem::new(format!("updates:{}:stale", m.name), Severity::Info, Check::Updates, "Package lists are out of date")
-                        .detail(format!("last refreshed {d} days ago"))
-                        .explain("This machine hasn't looked for updates in a while, so rounds can't tell whether security updates are waiting. Refreshing the lists changes nothing else.")
-                        .fix("sudo apt-get update", "Downloads the latest package lists. Nothing is installed."),
-                );
-            }
+            // A package manager only knows what its last refresh saw, and
+            // nothing at all before the first.
+            let (title, detail) = if r.rows("updates", "nolist").any(|p| p.first() == Some(&m.name)) {
+                ("No package lists yet", "never refreshed".to_string())
+            } else if let Some(d) = age_days.filter(|d| *d >= 7) {
+                ("Package lists are out of date", format!("last refreshed {d} days ago"))
+            } else {
+                continue;
+            };
+            out.push(
+                Problem::new(format!("updates:{}:stale", m.name), Severity::Info, Check::Updates, title)
+                    .detail(detail)
+                    .explain("This machine hasn't looked for updates in a while, so rounds can't tell whether security updates are waiting. The fix makes it look.")
+                    .fix(m.refresh.0, m.refresh.1),
+            );
             continue;
         }
         let security = if m.security_by_default {
@@ -715,11 +816,31 @@ fn parse_openssl_date(s: &str) -> Option<i64> {
 /// The common name from a subject, in OpenSSL 3 (`CN = a.com`), 1.1
 /// (`CN=a.com`) or LibreSSL (`/CN=a.com`) form.
 fn common_name(subject: &str) -> Option<String> {
-    let i = subject.find("CN")?;
-    let rest = subject[i + 2..].trim_start().strip_prefix('=')?.trim_start();
-    let end = rest.find([',', '/']).unwrap_or(rest.len());
-    let cn = rest[..end].trim();
-    (!cn.is_empty()).then(|| cn.to_string())
+    subject
+        .split([',', '/'])
+        .filter_map(|part| part.split_once('='))
+        .find(|(key, value)| key.trim() == "CN" && !value.trim().is_empty())
+        .map(|(_, value)| value.trim().to_string())
+}
+
+/// When a certificate made to last this long, in days, is close to its end.
+/// Most live for months and renew weeks ahead. Some only live for hours or
+/// days (Caddy's own, Let's Encrypt's short ones) and renew at a half or two
+/// thirds, so for those it's the last quarter that says renewal is failing.
+fn cert_urgency(left: i64, life: Option<i64>) -> Option<Severity> {
+    const DAY: i64 = 86_400;
+    if left <= 0 {
+        return Some(Severity::Critical);
+    }
+    if let Some(life) = life.filter(|l| *l < 30 * DAY) {
+        return (left < life / 4).then_some(Severity::Critical);
+    }
+    // Whole days, rounded: a certificate made for 90 days reads "in 90 days".
+    match (left + DAY / 2) / DAY {
+        ..=7 => Some(Severity::Critical),
+        8..=21 => Some(Severity::Warning),
+        _ => None,
+    }
 }
 
 fn certificates(r: &Report, now: i64) -> Vec<Problem> {
@@ -733,13 +854,9 @@ fn certificates(r: &Report, now: i64) -> Vec<Problem> {
             continue;
         }
         let expired = end <= now;
-        // Whole days, rounded: a certificate made for 3 days reads "in 3 days".
+        let life = p.get(3).and_then(|s| parse_openssl_date(s)).map(|start| end - start);
+        let Some(severity) = cert_urgency(end - now, life) else { continue };
         let days = (end - now + 43_200).div_euclid(86_400);
-        let severity = match days {
-            ..=7 => Severity::Critical,
-            8..=21 => Severity::Warning,
-            _ => continue,
-        };
         let title = match days {
             _ if expired => format!("Certificate for {name} expired"),
             0 => format!("Certificate for {name} expires today"),
@@ -1016,5 +1133,83 @@ mod tests {
         );
         let fix = disks(&r)[0].fix.clone().unwrap();
         assert!(fix.what.contains(", trims system logs to 200 MB and removes"), "{}", fix.what);
+    }
+
+    #[test]
+    fn no_lists_is_not_no_updates() {
+        let r = report("@@os\nhas=dnf\n@@updates\nnolist|dnf\nfetched|dnf|");
+        let ps = problems(&r, NOW);
+        assert_eq!(keys(&ps), ["updates:dnf:stale"]);
+        assert_eq!(ps[0].title, "No package lists yet");
+        assert_eq!(ps[0].fix.as_ref().unwrap().command, "sudo dnf makecache");
+        let c = coverage(&r);
+        assert_eq!(c.iter().find(|(k, _, _)| *k == Check::Updates).unwrap().1, Covered::Missing);
+        // Arch has no refresh on its own: that would be half an upgrade.
+        let r = report("@@os\nhas=pacman\n@@updates\nnolist|pacman");
+        assert_eq!(problems(&r, NOW)[0].fix.as_ref().unwrap().command, "sudo pacman -Syu");
+    }
+
+    #[test]
+    fn fixes_run_with_what_the_machine_has() {
+        let command = |os: &str| {
+            let r = report(&format!(
+                "@@os\nkernel=Linux\nhas=apt-get\nhas=journalctl\n{os}\n@@disk\n/dev/sda 41152736 40740000 412736 99% /"
+            ));
+            problems(&r, NOW)[0].fix.clone().unwrap().command
+        };
+        assert_eq!(command("uid=1000\nhas=sudo"), "sudo apt-get clean && sudo journalctl --vacuum-size=200M");
+        // Proxmox and small images log in as root and have no sudo.
+        assert_eq!(command("uid=0"), "apt-get clean && journalctl --vacuum-size=200M");
+        assert_eq!(command("uid=0\nhas=sudo"), "apt-get clean && journalctl --vacuum-size=200M");
+        assert_eq!(command("uid=1000\nhas=doas"), "doas apt-get clean && doas journalctl --vacuum-size=200M");
+        // An older report doesn't say.
+        assert!(command("").starts_with("sudo "));
+    }
+
+    #[test]
+    fn disks_that_are_full_on_purpose_or_hide_behind_a_name() {
+        let r = report(
+            "@@os\nkernel=Linux\nhas=apt-get\n@@disk\n\
+             /dev/sr0 5000000 5000000 0 100% /media/cdrom\n\
+             /dev/sdb1 50000000 49000000 1000000 98% /devdata\n\
+             /dev/sdb2 50000000 49000000 1000000 98% /run/media/usb\n\
+             /dev/sda1 482922 460000 0 100% /boot\n\
+             /dev/sda2 41152736 39880000 1272736 97% /\n\
+             @@readonly\n/media/cdrom\n/",
+        );
+        let ps = problems(&r, NOW);
+        assert_eq!(keys(&ps), ["disk:/devdata", "disk:/boot", "disk:/"]);
+        assert_eq!(ps[1].fix.as_ref().unwrap().command, "sudo apt-get autoremove --purge");
+    }
+
+    #[test]
+    fn a_check_that_stops_says_where() {
+        let r = Report::parse("@@os\nkernel=Linux\n@@updates\n@@reboot\n@@services\n@@containers\nengine=docker\n");
+        let ps = problems(&r, NOW);
+        assert_eq!(keys(&ps), ["probe"]);
+        assert_eq!(ps[0].detail, "while looking at the containers");
+    }
+
+    #[test]
+    fn short_certificates_get_time_to_renew() {
+        const HOUR: i64 = 3600;
+        const DAY: i64 = 24 * HOUR;
+        // Caddy's own certificates last 12 hours, and are never far from it.
+        assert_eq!(cert_urgency(5 * HOUR, Some(12 * HOUR)), None);
+        assert_eq!(cert_urgency(2 * HOUR, Some(12 * HOUR)), Some(Severity::Critical));
+        // Let's Encrypt's six-day ones renew half way.
+        assert_eq!(cert_urgency(3 * DAY, Some(160 * HOUR)), None);
+        assert_eq!(cert_urgency(DAY, Some(160 * HOUR)), Some(Severity::Critical));
+        assert_eq!(cert_urgency(20 * DAY, Some(90 * DAY)), Some(Severity::Warning));
+        assert_eq!(cert_urgency(5 * DAY, None), Some(Severity::Critical));
+        assert_eq!(cert_urgency(-5, Some(12 * HOUR)), Some(Severity::Critical));
+        assert_eq!(common_name("O = CNN Ltd, CN = news.example"), Some("news.example".into()));
+    }
+
+    #[test]
+    fn coverage_is_honest_about_what_it_cant_read() {
+        let find = |s: &str, k: Check| coverage(&report(s)).into_iter().find(|(x, _, _)| *x == k).unwrap();
+        assert_eq!(find("@@os\nhas=openssl\n@@certs\naccess=denied", Check::Certificate).1, Covered::Missing);
+        assert_eq!(find("@@containers\naccess=stopped", Check::Container).2, "Docker isn't running");
     }
 }
